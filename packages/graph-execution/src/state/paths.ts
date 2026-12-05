@@ -51,6 +51,10 @@ export const RUN_VALUE_OPTIONS: readonly string[] = [
   "--validate-at",
   "--idle-timeout",
   "--reviewers",
+  "--content",
+  "--refs",
+  "--plan-attempts",
+  "--replan",
   "--base",
   "--config",
 ];
