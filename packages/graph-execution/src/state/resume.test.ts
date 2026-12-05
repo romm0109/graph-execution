@@ -268,7 +268,7 @@ describe("reconcile", () => {
       expect(repaired.resumedAt).toEqual(expect.any(String));
 
       // The reviews were of a tree that no longer exists: the review phase starts over.
-      expect(repaired.review).toEqual({ phase: "validate", round: 0, validationRounds: 0, reports: {}, humanRound: 0, budgetBase: 0 });
+      expect(repaired.review).toEqual({ phase: "validate", round: 0, validationRounds: 0, reports: {}, humanRound: 0, budgetBase: 0, autoEscalations: 0 });
       expect(existsSync(path.join(runDir, "reports"))).toBe(false);
 
       // The run had finished (applied); made resumable again, and not re-applied over the first apply's files.
