@@ -5,7 +5,7 @@ import path from "node:path";
 import {
   applyOverrides,
   type Config,
-  CONFIG_FILE,
+  configFileOf,
   type ConfigOverrides,
   definedOverrides,
   loadConfig,
@@ -83,6 +83,8 @@ export interface EnvironmentOptions {
   providerInstance?: Provider;
   /** `--base`: the branch or commit the run starts from instead of HEAD. */
   base?: string;
+  /** `--config <file>`, absolute: read instead of `graph-execution.config.json` at the repo root. */
+  configFile?: string;
 }
 
 /** The git, config and provider checks of a run. Creates nothing and prints nothing. */
@@ -109,7 +111,7 @@ export async function checkEnvironment(opts: EnvironmentOptions): Promise<Enviro
   const baseIsCheckedOut = opts.base === undefined || (checkedOut !== undefined && (opts.base === checkedOut || opts.base === `refs/heads/${checkedOut}`));
   const startBranch = baseIsCheckedOut ? checkedOut : undefined;
 
-  const config = await loadConfig(repo);
+  const config = await loadConfig(repo, opts.configFile);
   const provider = opts.providerInstance ?? (await getProvider(opts.provider, repo));
   return { repo, startingCommit, ...(startBranch ? { startBranch } : {}), baseIsCheckedOut, config, provider };
 }
@@ -197,6 +199,8 @@ export interface PreflightOptions {
   providerInstance?: Provider;
   /** `--reviewers <file>`; the env var is read here too. */
   reviewers?: string;
+  /** `--config <file>`, as given (resolved against `cwd`); refused on `--resume`. */
+  config?: string;
   /** Where `GRAPH_EXECUTION_REVIEWERS` is read; `process.env` when omitted. */
   env?: NodeJS.ProcessEnv;
   /** `--content <file>`: the planner writes the spec and the tasks. */
@@ -221,6 +225,8 @@ export type PreflightResult =
       reviewersFile?: string;
       /** The run's enabled reviewers; the built-ins without a reviewers file. */
       reviewers: Reviewer[];
+      /** `--config`, absolute; absent for the repo root's config file. */
+      configFile?: string;
     }
   | {
       /** `--content`: the planner writes the spec and the tasks once the run exists. */
@@ -230,6 +236,7 @@ export type PreflightResult =
       refs: PlanRef[];
       reviewersFile?: string;
       reviewers: Reviewer[];
+      configFile?: string;
     }
   | {
       kind: "resume";
@@ -277,8 +284,7 @@ export async function preflight(opts: PreflightOptions): Promise<PreflightResult
   validateGraph(tasks);
   await loadTestPlan(opts.tasksDir);
   const layers = executionLayers(tasks);
-  const { env, reviewersFile, reviewers } = await checkRunEnvironment(opts, opts.provider);
-  return { kind: "run", tasks, layers, env, ...(reviewersFile ? { reviewersFile } : {}), reviewers };
+  return { kind: "run", tasks, layers, ...(await checkRunEnvironment(opts, opts.provider)) };
 }
 
 /** The checks of `--content`: no tasks folder or spec, a readable content file, then the same environment as a run. */
@@ -287,8 +293,7 @@ async function preflightPlan(opts: PreflightOptions, content: string): Promise<P
   if (!opts.provider) throw new UsageError("missing required option --provider <name>");
   await checkInputFile(content, "content");
   const refs = opts.refs !== undefined ? await readRefsFile(path.resolve(opts.cwd, opts.refs)) : [];
-  const { env, reviewersFile, reviewers } = await checkRunEnvironment(opts, opts.provider);
-  return { kind: "plan", env, refs, ...(reviewersFile ? { reviewersFile } : {}), reviewers };
+  return { kind: "plan", refs, ...(await checkRunEnvironment(opts, opts.provider)) };
 }
 
 /** Reads and checks a `--refs` file: a JSON array of `{ ref, url?, title? }` without duplicate refs. */
@@ -320,7 +325,7 @@ export async function readRefsFile(file: string): Promise<PlanRef[]> {
 async function checkRunEnvironment(
   opts: PreflightOptions,
   provider: string,
-): Promise<{ env: Environment; reviewersFile?: string; reviewers: Reviewer[] }> {
+): Promise<{ env: Environment; reviewersFile?: string; reviewers: Reviewer[]; configFile?: string }> {
   const file = reviewersFileOf(opts.reviewers, opts.env ?? process.env);
   let reviewersFile: string | undefined;
   let reviewers: Reviewer[] = [...BUILTIN_REVIEWERS];
@@ -334,11 +339,17 @@ async function checkRunEnvironment(
     }
   }
 
-  const env = await checkEnvironment({ cwd: opts.cwd, provider, providerInstance: opts.providerInstance });
+  const configFile = opts.config === undefined ? undefined : path.resolve(opts.cwd, opts.config);
+  const env = await checkEnvironment({
+    cwd: opts.cwd,
+    provider,
+    providerInstance: opts.providerInstance,
+    ...(configFile ? { configFile } : {}),
+  });
   // Validated here too, so `--web` refuses a bad combination before the hand-off.
   env.config = applyOverrides(env.config, opts.overrides);
   await checkReviewerProviders(reviewers, provider, env.repo);
-  return { env, ...(reviewersFile ? { reviewersFile } : {}), reviewers };
+  return { env, ...(reviewersFile ? { reviewersFile } : {}), reviewers, ...(configFile ? { configFile } : {}) };
 }
 
 async function preflightResume(opts: PreflightOptions): Promise<PreflightResult> {
@@ -352,6 +363,9 @@ async function preflightResume(opts: PreflightOptions): Promise<PreflightResult>
   }
   if (opts.escalation !== undefined) {
     throw new UsageError("--resume takes no --escalation or --no-escalation: the setting comes from the saved run");
+  }
+  if (opts.config !== undefined) {
+    throw new UsageError("cannot change --config on --resume: the run keeps the options it started with");
   }
   const given = Object.entries(definedOverrides(opts.overrides))[0];
   if (given) {
@@ -407,7 +421,7 @@ async function preflightResume(opts: PreflightOptions): Promise<PreflightResult>
       await checkInputFile(file, "feedback");
       feedback = (await readFile(file, "utf8")).trim();
     }
-    const config = applyOverrides(await loadConfig(repo), state.overrides);
+    const config = applyOverrides(await loadConfig(repo, state.configFile), state.overrides);
     const provider = opts.providerInstance ?? (await getProvider(state.provider, repo));
     await checkReviewerProviders(await readRunReviewers(runDir), state.provider, repo);
     return { kind: "replan", repo, runDir, store, config, provider, ...(feedback !== undefined ? { feedback } : {}) };
@@ -423,12 +437,13 @@ async function preflightResume(opts: PreflightOptions): Promise<PreflightResult>
   }
 
   const inputs = runInputs(state, runDir);
-  const current = await computeHashes(path.join(repo, CONFIG_FILE), inputs.tasksDir, inputs.specPath, path.join(runDir, RUN_REVIEWERS_FILE));
+  const configFile = configFileOf(repo, state.configFile);
+  const current = await computeHashes(configFile, inputs.tasksDir, inputs.specPath, path.join(runDir, RUN_REVIEWERS_FILE));
   const changed = changedInputs(state.hashes, current);
   if (changed.length > 0) {
     throw new Error(
       `cannot resume run ${state.runId}: the ${changed.join(", the ")} changed since the run started ` +
-        `(spec ${inputs.specPath}, tasks ${inputs.tasksDir}, config ${path.join(repo, CONFIG_FILE)})`,
+        `(spec ${inputs.specPath}, tasks ${inputs.tasksDir}, config ${configFile})`,
     );
   }
   // Once a resolution changed the task set, the run's own copy is the effective one; the user's folder is unchanged.
@@ -436,7 +451,7 @@ async function preflightResume(opts: PreflightOptions): Promise<PreflightResult>
   validateGraph(tasks);
   await loadTestPlan(inputs.tasksDir);
 
-  const config = applyOverrides(await loadConfig(repo), state.overrides);
+  const config = applyOverrides(await loadConfig(repo, state.configFile), state.overrides);
   const provider = opts.providerInstance ?? (await getProvider(state.provider, repo));
   await checkReviewerProviders(await readRunReviewers(runDir), state.provider, repo);
   return { kind: "resume", repo, runDir, store, tasks, config, provider, ...(opts.approvePlan ? { approvePlan: true as const } : {}) };

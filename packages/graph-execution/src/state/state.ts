@@ -110,6 +110,8 @@ export const stateSchema = z.object({
   tasksSource: z.enum(["folder", "run"]).default("folder"),
   /** Config keys overridden by run flags (`--attempts`, …), as given; resume applies them over the config again. */
   overrides: overridesSchema.optional(),
+  /** `--config <file>`, absolute; absent when the run reads `graph-execution.config.json` at the repo root. */
+  configFile: z.string().optional(),
   /**
    * Absent while `status` is `planning` (and in `needs-info`). For a planned run they are the paths the files land on
    * in the repository (`<repo>/docs/prd/<name>.md`, `<repo>/.agents/tasks/<name>`); until the run is applied the files

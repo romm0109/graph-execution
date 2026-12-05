@@ -60,6 +60,8 @@ export interface RunOptions {
   webServe?: boolean;
   /** `--reviewers <file>`; default: `$GRAPH_EXECUTION_REVIEWERS`, else the built-in reviewers. */
   reviewers?: string;
+  /** `--config <file>`: read instead of `<repo>/graph-execution.config.json`; refused on `--resume`. */
+  config?: string;
   /** graph-manager's terminal flag; the plain engine refuses it. */
   sandbox?: boolean;
   /** `--content <file>`: plan the spec and the tasks from this markdown, then run them. */
@@ -165,6 +167,7 @@ async function runGraph(
     refs: opts.refs,
     planGate: opts.planGate,
     ...planFlags(opts),
+    config: opts.config,
   });
   if (pre.kind !== "run") throw new Error("unreachable");
   const { tasks, layers } = pre;
@@ -182,6 +185,7 @@ async function runGraph(
     provider: opts.provider!,
     references: [spec, tasksDir],
     ...(opts.base !== undefined ? { base: opts.base } : {}),
+    ...(pre.configFile ? { configFile: pre.configFile } : {}),
   });
   console.log(`Run ${ctx.runId}: integration branch graph/${ctx.runId}`);
   if (opts.merge !== false && opts.base !== undefined && !ctx.startBranch) {
@@ -213,6 +217,7 @@ async function runGraph(
     escalation: opts.escalation,
     overrides: overridesOf(opts),
     ...(pre.reviewersFile ? { reviewersFile: pre.reviewersFile } : {}),
+    ...(pre.configFile ? { configFile: pre.configFile } : {}),
     ...(retry ? { retry, retryFailures } : {}),
   });
   return result;
@@ -241,10 +246,16 @@ async function runPlannedGraph(
     refs: opts.refs,
     planGate: opts.planGate,
     ...planFlags(opts),
+    config: opts.config,
   });
   if (pre.kind !== "plan") throw new Error("unreachable");
 
-  const ctx = await startup({ cwd: process.cwd(), provider: opts.provider!, references: [content] });
+  const ctx = await startup({
+    cwd: process.cwd(),
+    provider: opts.provider!,
+    references: [content],
+    ...(pre.configFile ? { configFile: pre.configFile } : {}),
+  });
   console.log(`Run ${ctx.runId}: integration branch graph/${ctx.runId}`);
   if (opts.merge !== false && ctx.startBranch && opts.planGate === false) {
     console.log(
@@ -269,6 +280,7 @@ async function runPlannedGraph(
     humanReview: opts.humanReview,
     overrides: overridesOf(opts),
     ...(pre.reviewersFile ? { reviewersFile: pre.reviewersFile } : {}),
+    ...(pre.configFile ? { configFile: pre.configFile } : {}),
     ...(retry ? { retry } : {}),
     ...(planningUi ? { planningUi } : {}),
   });
@@ -369,6 +381,7 @@ export function buildProgram(): Command {
       parseMinutes,
     )
     .option("--reviewers <file>", "reviewers file (JSON); default: $GRAPH_EXECUTION_REVIEWERS, else the built-in code reviewer and live tester")
+    .option("--config <file>", "config file to read instead of graph-execution.config.json at the repo root")
     .option("--sandbox", "run in a graph-manager sandbox (only in a graph-manager terminal)")
     .addOption(new Option("--web-serve").hideHelp())
     .action(async (tasksDir: string | undefined, opts: RunOptions) => {
@@ -396,6 +409,7 @@ export function buildProgram(): Command {
               refs: opts.refs,
               planGate: opts.planGate,
               ...planFlags(opts),
+              config: opts.config,
             },
           }),
         );
@@ -422,6 +436,7 @@ export function buildProgram(): Command {
           refs: opts.refs,
           planGate: opts.planGate,
           ...planFlags(opts),
+          config: opts.config,
         });
         const review = (pre.kind === "resume" || pre.kind === "replan") && pre.store.state.humanReview;
         const escalation = (pre.kind === "resume" || pre.kind === "replan") && pre.store.state.escalation;

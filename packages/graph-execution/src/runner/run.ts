@@ -23,8 +23,9 @@ import {
   RM_RETRY,
 } from "../git/git.js";
 import { createMergeLock } from "../git/mutex.js";
-import { applyOverrides, CONFIG_FILE, type ConfigOverrides, definedOverrides } from "../config/config.js";
+import { applyOverrides, configFileOf, type ConfigOverrides, definedOverrides } from "../config/config.js";
 import { executionLayers } from "../graph/validate.js";
+import { writeGraphFile } from "../ui/rungraph.js";
 import { getProvider } from "../providers/index.js";
 import type { AgentEvent, AgentRun, InteractiveOptions, Provider } from "../providers/types.js";
 import type { Task } from "../graph/task.js";
@@ -124,6 +125,8 @@ export interface RunGraphOptions {
   reviewersFile?: string;
   /** A planned run's plan stage, kept in the run page's state while the tasks run. */
   plan?: PlanView;
+  /** `--config <file>`, absolute; saved in state.json so a resume reads it again. */
+  configFile?: string;
 }
 
 /** How one pass over the graph ended; `error` is what aborted it. */
@@ -207,7 +210,7 @@ export async function run(ctx: RunContext, tasks: Task[], opts: RunGraphOptions)
     // The reviewers file is copied byte for byte: resume and retry read the copy, never the original.
     const reviewersCopy = opts.reviewersFile ? path.join(ctx.runDir, RUN_REVIEWERS_FILE) : undefined;
     if (opts.reviewersFile && reviewersCopy) await copyFile(opts.reviewersFile, reviewersCopy);
-    const hashes = await computeHashes(path.join(ctx.repo, CONFIG_FILE), opts.tasksDir, opts.specPath, reviewersCopy);
+    const hashes = await computeHashes(configFileOf(ctx.repo, opts.configFile), opts.tasksDir, opts.specPath, reviewersCopy);
     const overrides = definedOverrides(opts.overrides);
     const runCtx: RunContext = { ...ctx, config: applyOverrides(ctx.config, overrides) };
     const store = new StateStore(path.join(ctx.runDir, "state.json"), {
@@ -223,6 +226,7 @@ export async function run(ctx: RunContext, tasks: Task[], opts: RunGraphOptions)
       escalations: [],
       tasksSource: "folder",
       ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
+      ...(opts.configFile !== undefined ? { configFile: opts.configFile } : {}),
       status: "running",
       specPath: path.resolve(opts.specPath),
       tasksDir: path.resolve(opts.tasksDir),
@@ -284,6 +288,7 @@ export async function runPlanned(ctx: RunContext, opts: PlannedRunOptions): Prom
       escalation: opts.escalation ?? ctx.config.escalation,
       escalations: [],
       tasksSource: "folder",
+      ...(opts.configFile !== undefined ? { configFile: opts.configFile } : {}),
       ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
       status: "planning",
       tasks: {},
@@ -449,7 +454,7 @@ async function planAndContinue(ctx: RunContext, store: StateStore, opts: PlanCon
     const { name, tasks, dropped, questions } = outcome;
     store.state.plan!.name = name;
     const inputs = runInputs(store.state, ctx.runDir);
-    const hashes = await computeHashes(path.join(ctx.repo, CONFIG_FILE), inputs.tasksDir, inputs.specPath, reviewersCopy);
+    const hashes = await computeHashes(configFileOf(ctx.repo, store.state.configFile), inputs.tasksDir, inputs.specPath, reviewersCopy);
     await store.update((s) => {
       s.specPath = path.join(ctx.repo, ...planSpecRel(name).split("/"));
       s.tasksDir = path.join(ctx.repo, ...planTasksRel(name).split("/"));
@@ -732,6 +737,14 @@ async function execute(ctx: RunContext, initialTasks: Task[], store: StateStore,
     reviewers: reviewerList,
     customReviewers: custom,
   });
+  // graph.json: the live graph for other processes (`readRunGraph` in graph-execution/api).
+  const graphFile = writeGraphFile(view, ctx.runDir, {
+    provider: ctx.provider.name,
+    ...(mergeTarget ? { mergeTarget } : {}),
+    humanReview: store.state.humanReview === true,
+    layers: executionLayers(tasks).map((layer) => layer.map((t) => t.id)),
+    parents: Object.fromEntries(tasks.map((t) => [t.id, [...t.dependencies]])),
+  });
   const changes = new ChangeTracker(events);
   // After a resume, merged tasks show their stats again from git history.
   for (const id of mergedIds()) {
@@ -908,6 +921,7 @@ async function execute(ctx: RunContext, initialTasks: Task[], store: StateStore,
     await advisors?.stopAll().catch(() => undefined);
     await ui?.stop();
     summaries.stop();
+    await graphFile.stop();
     view.dispose();
     stopReports();
     for (const off of stopFixRanges) off();
