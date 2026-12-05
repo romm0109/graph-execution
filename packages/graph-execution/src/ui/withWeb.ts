@@ -1,4 +1,5 @@
 import { rm, writeFile } from "node:fs/promises";
+import { nodeLabel } from "../escalation/schema.js";
 import os from "node:os";
 import { startWebUi } from "../web/start.js";
 import { webJsonPath } from "../web/webjson.js";
@@ -42,7 +43,7 @@ export function withWebUi(terminal: UiFactory, options: WithWebOptions = {}): Ui
     }
     const offs = [
       o.events.on("review:waiting", () => log(`waiting for your review: ${url}`)),
-      o.events.on("escalation:open", ({ id, node }) => log(`waiting for your decision on ${id} (${node === "fixer" ? "the fixer" : `task ${node}`}): ${url}`)),
+      o.events.on("escalation:open", ({ id, node }) => log(`waiting for your decision on ${id} (${nodeLabel(node) === `task ${node}` ? nodeLabel(node) : `the ${nodeLabel(node)}`}): ${url}`)),
     ];
     return {
       log,

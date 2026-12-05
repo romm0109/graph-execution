@@ -10,8 +10,9 @@ import { TEST_PLAN_FILE } from "../graph/testPlan.js";
 import { byId, validateGraph } from "../graph/validate.js";
 import type { GraphUpdate } from "../scheduler/scheduler.js";
 import { acquireLock, StateStore, type TaskState } from "../state/state.js";
-import type { EscalationRecord } from "./schema.js";
+import { type EscalationRecord, isFixerNode, isReviewNode, nodeLabel, REVIEW_NODE } from "./schema.js";
 import { loadEscalations, saveEscalation } from "./store.js";
+import { addWaivers, DEFAULT_WAIVE_REASON, type Waiver } from "./waivers.js";
 
 /** How a paused branch is resolved (docs/prd/escalation.md, "Resolution"). */
 export const resolutionSchema = z.object({
@@ -34,6 +35,8 @@ export const resolutionSchema = z.object({
   addTasks: z.array(taskSchema).optional(),
   removeTasks: z.array(z.string()).optional(),
   reopen: z.array(z.string()).optional(),
+  /** Finding ids of review escalations (`plan-T1`, `T3`, `security-S2`) that no longer block the review. */
+  waive: z.array(z.string().min(1)).optional(),
 });
 export type Resolution = z.infer<typeof resolutionSchema>;
 
@@ -93,6 +96,25 @@ export function checkResolution(input: ResolutionInput, raw: unknown): CheckedRe
     const record = input.escalations.find((e) => e.id === id);
     if (record?.status !== "open") throw new ResolutionError(409, "not_open", `escalation ${id} is not open`);
     resolved.push(record);
+  }
+  const waive = [...new Set(resolution.waive ?? [])];
+  if (waive.length > 0) {
+    if (resolution.action !== "continue") throw new ResolutionError(400, "invalid", `"${resolution.action}" takes no waive`);
+    if (resolved.some((e) => !isReviewNode(e.node))) {
+      throw new ResolutionError(400, "invalid_waive", "only review escalations can waive findings");
+    }
+    const known = new Set(resolved.flatMap((e) => e.findings ?? []));
+    const unknown = waive.filter((id) => !known.has(id));
+    if (unknown.length > 0) {
+      throw new ResolutionError(400, "unknown_finding", `no resolved escalation is about finding(s) ${unknown.join(", ")}`);
+    }
+  }
+  if (
+    resolution.action === "continue" &&
+    waive.length === 0 &&
+    resolved.some((e) => e.node === REVIEW_NODE.review && (e.autoEscalation ?? 1) >= 2)
+  ) {
+    throw new ResolutionError(400, "fix_budget_spent", "the fix budget is spent: waive the findings or abort");
   }
   for (const a of resolution.answers ?? []) {
     const record = resolved.find((e) => e.id === a.escalationId);
@@ -197,9 +219,31 @@ async function writeRunTasks(runDir: string, tasks: Task[], tasksDir: string): P
 }
 
 /**
+ * True when an `abort` resolution ends only the review (docs/prd/test-escalation.md): every escalation it resolves is
+ * the live tester's (`@tester`) or the engine's (`@review`). The review then ends exhausted; the run is not aborted.
+ */
+export function isReviewAbort(resolution: Resolution, escalations: readonly EscalationRecord[]): boolean {
+  if (resolution.action !== "abort") return false;
+  const resolved = escalations.filter((e) => resolution.escalationIds.includes(e.id));
+  return resolved.length > 0 && resolved.every((e) => isReviewNode(e.node) && !isFixerNode(e.node));
+}
+
+/** The waivers a `continue` resolution with `waive` adds, each tied to the resolved escalation that names it. */
+export function waiversOf(resolution: Resolution, escalations: readonly EscalationRecord[], at: string): Waiver[] {
+  const reason = resolution.guidance?.trim() || DEFAULT_WAIVE_REASON;
+  const resolved = escalations.filter((e) => resolution.escalationIds.includes(e.id));
+  return [...new Set(resolution.waive ?? [])].flatMap((findingId) => {
+    const by = resolved.find((e) => (e.findings ?? []).includes(findingId));
+    return by ? [{ findingId, escalationId: by.id, reason, at }] : [];
+  });
+}
+
+/**
  * Checks and applies a resolution to the run's state: writes the run's task copy when the task set changed, resets
  * the requeued tasks to a fresh `pending`, adds and drops state entries, and marks the escalations resolved. For
  * `abort` it marks them resolved and the run `aborted` for good (`abortedBy`); a live caller also ends its process. Throws `ResolutionError` when refused.
+ * An `abort` of review escalations only (`isReviewAbort`) leaves the run as it is: the review ends exhausted. A `waive`
+ * is appended to `<runDir>/reviews/waivers.json` before the escalations are marked resolved.
  */
 export async function applyResolution(
   runDir: string,
@@ -213,9 +257,12 @@ export async function applyResolution(
     raw,
   );
   const { resolution } = checked;
+  const reviewAbort = isReviewAbort(resolution, escalations);
   const abort = resolution.action === "abort";
   if (!abort && checked.changed) await writeRunTasks(runDir, checked.tasks, store.state.tasksDir);
   const resolvedAt = new Date().toISOString();
+  const waivers = waiversOf(resolution, escalations, resolvedAt);
+  if (waivers.length > 0) await addWaivers(runDir, waivers);
   const ids = new Set(resolution.escalationIds);
   for (const record of escalations) {
     if (ids.has(record.id)) await saveEscalation(runDir, { ...record, status: "resolved", resolvedAt, resolution });
@@ -223,6 +270,7 @@ export async function applyResolution(
   const reopened = new Set(resolution.reopen ?? []);
   await store.update((s) => {
     for (const e of s.escalations) if (ids.has(e.id)) e.status = "resolved";
+    if (reviewAbort) return;
     if (abort) {
       // The run ends as `aborted` and stays so: `--resume` refuses it (live, the run process also ends itself).
       s.status = "aborted";
@@ -274,7 +322,7 @@ export function decisionSection(input: { escalations: EscalationRecord[]; resolu
     out.push("This task's branch of the run was paused for a decision, which has now been made.", "");
   }
   for (const e of [...input.escalations].sort((a, b) => byId(a.id, b.id))) {
-    out.push(`Escalation ${e.id} (task ${e.node}): ${e.reason}`, "");
+    out.push(`Escalation ${e.id} (${nodeLabel(e.node)}): ${e.reason}`, "");
     for (const q of e.questions) {
       const answer = input.resolution.answers?.find((a) => a.escalationId === e.id && a.questionId === q.id);
       out.push(`- ${q.id}: ${q.question}`);

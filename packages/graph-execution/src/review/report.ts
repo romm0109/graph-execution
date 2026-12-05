@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
+import type { Waiver } from "../escalation/waivers.js";
 import type { TestPlan } from "../graph/testPlan.js";
 
 export const severitySchema = z.enum(["blocker", "major", "minor"]);
@@ -24,7 +25,8 @@ export const findingSchema = z.object({
 });
 export type Finding = z.infer<typeof findingSchema>;
 
-export const verdictSchema = z.enum(["pass", "fail", "blocked"]);
+/** `waived` is set by the tool only, for a case a resolution waived; a tester that reports it gets `fail`. */
+export const verdictSchema = z.enum(["pass", "fail", "blocked", "waived"]);
 export type Verdict = z.infer<typeof verdictSchema>;
 export const caseResultSchema = z.object({
   id: z.string().min(1),
@@ -219,23 +221,27 @@ export function countBySeverity(findings: readonly Finding[]): Record<Severity, 
 /** Counts the findings a re-review marked `fixed`. */
 export const countFixed = (findings: readonly Finding[]): number => findings.filter((f) => f.status === "fixed").length;
 
-export interface PlanStats { total: number; passed: number; failed: number; blocked: number }
+export interface PlanStats { total: number; passed: number; failed: number; blocked: number; waived: number }
 
 /** Counts of a tester report's test plan verdicts; undefined when the report has no cases. */
 export function planStats(report: Report | undefined): PlanStats | undefined {
   const cases = report?.cases;
   if (!cases || cases.length === 0) return undefined;
   const count = (v: CaseResult["verdict"]): number => cases.filter((c) => c.verdict === v).length;
-  return { total: cases.length, passed: count("pass"), failed: count("fail"), blocked: count("blocked") };
+  return { total: cases.length, passed: count("pass"), failed: count("fail"), blocked: count("blocked"), waived: count("waived") };
 }
 
 /**
  * Unresolved blocker and major findings: the ones that keep the review loop going (PRD §7.6). A previous finding the
- * reviewer verified as `not_fixed` is still open; only `fixed` resolves one.
+ * reviewer verified as `not_fixed` is still open; only `fixed` resolves one. A finding whose id is in `waived` (a
+ * resolution waived it, `reviews/waivers.json`) never blocks.
  */
-export const openBlocking = (report: Report): Finding[] =>
+export const openBlocking = (report: Report, waived?: ReadonlySet<string>): Finding[] =>
   report.findings.filter(
-    (f) => f.status !== "fixed" && (report.blockAt === "blocker" ? f.severity === "blocker" : f.severity !== "minor"),
+    (f) =>
+      f.status !== "fixed" &&
+      !waived?.has(f.id) &&
+      (report.blockAt === "blocker" ? f.severity === "blocker" : f.severity !== "minor"),
   );
 
 /**
@@ -267,25 +273,32 @@ export function applyReviewerRules(report: Report, r: { id: string; blockAt: "ma
 export const PLAN_PREFIX = "plan-";
 export const planFindingId = (caseId: string): string => `${PLAN_PREFIX}${caseId}`;
 
+export interface TestPlanOptions {
+  /** Case ids the tester escalated this round: their findings stay open but minor while the escalation waits. */
+  escalated?: ReadonlySet<string>;
+  /** The run's waivers: a waived case gets the verdict `waived` with the waiver's reason, and no finding. */
+  waivers?: readonly Waiver[];
+}
+
 /**
  * Applies the test plan to a tester report (PRD 05 §6): fills case titles/priorities, drops unknown cases,
  * replaces `plan-*` findings with ones made from the verdicts. `previous` is the previous round's tester report.
+ * A `waived` verdict the tester reported itself counts as `fail`; only a waiver in `opts.waivers` waives a case.
  */
-export function applyTestPlan(report: Report, plan: TestPlan, previous?: Report): Report {
+export function applyTestPlan(report: Report, plan: TestPlan, previous?: Report, opts: TestPlanOptions = {}): Report {
   const own = report.findings.filter((f) => !f.id.startsWith(PLAN_PREFIX));
+  const waiverOf = new Map((opts.waivers ?? []).map((w) => [w.findingId, w]));
+  const escalated = opts.escalated ?? new Set<string>();
   const note = report.notes?.find((n) => n.startsWith(NOT_PERFORMED_PREFIX));
   if (note) {
-    const cases = plan.cases.map((c) => ({
-      id: c.id,
-      verdict: "blocked" as const,
-      evidence: note,
-      title: c.title,
-      priority: c.priority,
-    }));
+    const cases: CaseResult[] = plan.cases.map((c) => {
+      const w = waiverOf.get(planFindingId(c.id));
+      return { id: c.id, verdict: w ? "waived" : "blocked", evidence: w ? w.reason : note, title: c.title, priority: c.priority };
+    });
     // Nothing was verified: previous plan findings that are not fixed stay open, as ordinary findings do.
     const planIds = new Set(plan.cases.map((c) => planFindingId(c.id)));
     const carried = (previous?.findings ?? []).filter(
-      (f) => f.id.startsWith(PLAN_PREFIX) && planIds.has(f.id) && f.status !== "fixed",
+      (f) => f.id.startsWith(PLAN_PREFIX) && planIds.has(f.id) && f.status !== "fixed" && !waiverOf.has(f.id),
     );
     return { ...report, findings: [...own, ...carried], cases };
   }
@@ -298,10 +311,17 @@ export function applyTestPlan(report: Report, plan: TestPlan, previous?: Report)
   const cases: CaseResult[] = [];
   const planFindings: Finding[] = [];
   for (const c of plan.cases) {
-    const r = reported.get(c.id);
-    if (!r) continue;
-    cases.push({ ...r, title: c.title, priority: c.priority });
+    const given = reported.get(c.id);
+    if (!given) continue;
     const id = planFindingId(c.id);
+    const waiver = waiverOf.get(id);
+    if (waiver) {
+      cases.push({ ...given, verdict: "waived", evidence: waiver.reason, title: c.title, priority: c.priority });
+      continue;
+    }
+    // Only the tool waives a case: a tester's own `waived` is a failure.
+    const r: CaseResult = given.verdict === "waived" ? { ...given, verdict: "fail" } : given;
+    cases.push({ ...r, title: c.title, priority: c.priority });
     const before = wasFailing.get(id);
     const evidence = r.evidence?.trim() ? r.evidence : (before?.failureScenario ?? `case ${c.id} is ${r.verdict}`);
     if (r.verdict === "pass") {
@@ -311,13 +331,60 @@ export function applyTestPlan(report: Report, plan: TestPlan, previous?: Report)
     }
     planFindings.push({
       id,
-      severity: r.verdict === "fail" && c.priority === "must" ? "blocker" : "major",
+      // An escalated case waits for a decision: kept open, but the fixer doesn't work on it meanwhile.
+      severity: escalated.has(c.id) ? "minor" : r.verdict === "fail" && c.priority === "must" ? "blocker" : "major",
       description: c.title,
       failureScenario: evidence,
       status: before ? "not_fixed" : "open",
     });
   }
   return { ...report, findings: [...own, ...planFindings], cases };
+}
+
+/**
+ * Applies the run's waivers to a finished report: a waived case gets the verdict `waived` with the waiver's reason
+ * and loses its `plan-` finding; any other waived finding becomes minor, its description noting the waiver. Returns
+ * `report` itself when no waiver applies.
+ */
+export function applyWaivers(report: Report, waivers: readonly Waiver[]): Report {
+  const waiverOf = new Map(waivers.map((w) => [w.findingId, w]));
+  const applies =
+    report.findings.some((f) => waiverOf.has(f.id) && !(f.severity === "minor" && !f.id.startsWith(PLAN_PREFIX) && f.description.includes("(waived:"))) ||
+    (report.cases ?? []).some((c) => c.verdict !== "waived" && waiverOf.has(planFindingId(c.id)));
+  if (!applies) return report;
+  const findings = report.findings.flatMap((f): Finding[] => {
+    const w = waiverOf.get(f.id);
+    if (!w) return [f];
+    if (f.id.startsWith(PLAN_PREFIX)) return [];
+    if (f.severity === "minor" && f.description.includes("(waived:")) return [f];
+    return [{ ...f, severity: "minor", description: `${f.description} (waived: ${w.reason})` }];
+  });
+  const next: Report = { ...report, findings };
+  if (report.cases) {
+    next.cases = report.cases.map((c) => {
+      const w = waiverOf.get(planFindingId(c.id));
+      return w ? { ...c, verdict: "waived", evidence: w.reason } : c;
+    });
+  }
+  return next;
+}
+
+/**
+ * After a tester escalation was resolved without waiving them: the escalated cases' findings (kept minor while the
+ * escalation waited) block again, as their verdicts and priorities say. Returns `report` itself when nothing changes.
+ */
+export function restoreEscalated(report: Report, caseIds: readonly string[]): Report {
+  const byId = new Map((report.cases ?? []).map((c) => [planFindingId(c.id), c]));
+  const ids = new Set(caseIds.map(planFindingId));
+  let changed = false;
+  const findings = report.findings.map((f) => {
+    const c = byId.get(f.id);
+    if (!ids.has(f.id) || !c || f.severity !== "minor" || f.status === "fixed") return f;
+    if (c.verdict !== "fail" && c.verdict !== "blocked") return f;
+    changed = true;
+    return { ...f, severity: c.verdict === "fail" && c.priority === "must" ? ("blocker" as const) : ("major" as const) };
+  });
+  return changed ? { ...report, findings } : report;
 }
 
 /** Markdown rendering of a report, for the TUI. */

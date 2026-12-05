@@ -23,6 +23,7 @@
 - [Landing site at graph-execution.com](features/landing-site.md)
 - [Terminal lag: instant echo, WebGL, batched output](features/terminal-instant-echo.md)
 - [Escalation: a task agent stops its branch and asks for a decision (KAN-105 … KAN-108)](features/escalation.md)
+- [Test escalation: the review asks for a decision instead of failing (@tester, @fixer, @review, waived)](features/test-escalation.md)
 - [graph-manager on phones: nav drawer, terminal keys, installable app, optional HTTPS](features/mobile-web.md)
 - [Isolated runs and terminals, and a Create PR that can recover (KAN-97 … KAN-104)](features/isolated-workspaces.md)
 - [The run graph as a public, embeddable module: graph-execution/graph and graph.css](features/embeddable-graph.md)

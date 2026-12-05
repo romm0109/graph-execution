@@ -4,7 +4,16 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { type Task, taskSchema } from "../graph/task.js";
 import { initialReviewState, StateStore, type TaskState } from "../state/state.js";
-import { applyResolution, checkResolution, decisionSection, ResolutionError, type ResolutionInput } from "./resolve.js";
+import {
+  applyResolution,
+  checkResolution,
+  decisionSection,
+  isReviewAbort,
+  ResolutionError,
+  type ResolutionInput,
+  waiversOf,
+} from "./resolve.js";
+import { waiversPath } from "./waivers.js";
 import type { EscalationRecord } from "./schema.js";
 import { loadEscalations, saveEscalation } from "./store.js";
 
@@ -275,5 +284,150 @@ describe("applyResolution", () => {
     expect(update).toEqual({ tasks: TASKS, requeue: [], removed: [] });
     expect(store.state.tasks["2"]!.status).toBe("escalated");
     expect(store.state.escalations[0]!.status).toBe("resolved");
+  });
+});
+
+describe("waive (docs/prd/test-escalation.md)", () => {
+  const review = (id: string, node: string, findings: string[], extra: Partial<EscalationRecord> = {}): EscalationRecord => ({
+    ...record(id, node),
+    source: node === "@tester" ? "tester" : node === "@review" ? "review" : "agent",
+    round: 1,
+    findings,
+    ...extra,
+  });
+  const merged = states({ "1": "merged", "2": "merged", "3": "merged", "4": "merged" });
+
+  it("accepts waiving a finding of the resolved review escalation", () => {
+    const r = checkResolution(input({ states: merged, escalations: [review("E1", "@tester", ["plan-T1"])] }), {
+      escalationIds: ["E1"],
+      action: "continue",
+      waive: ["plan-T1"],
+    });
+    expect(r.resolution.waive).toEqual(["plan-T1"]);
+    expect(r.requeue).toEqual([]);
+  });
+
+  it("refuses waive on a task escalation (invalid_waive)", () => {
+    expect(refused(() => checkResolution(input(), { escalationIds: ["E1"], action: "continue", waive: ["plan-T1"] }))).toEqual({
+      status: 400,
+      code: "invalid_waive",
+      message: "only review escalations can waive findings",
+    });
+  });
+
+  it("refuses an id the escalation is not about (unknown_finding)", () => {
+    const e = refused(() =>
+      checkResolution(input({ states: merged, escalations: [review("E1", "@tester", ["plan-T1"])] }), {
+        escalationIds: ["E1"],
+        action: "continue",
+        waive: ["plan-T9"],
+      }),
+    );
+    expect(e).toMatchObject({ status: 400, code: "unknown_finding" });
+    expect(e.message).toContain("plan-T9");
+  });
+
+  it("refuses waive with abort or change", () => {
+    const escalations = [review("E1", "@review", ["plan-T1"])];
+    expect(refused(() => checkResolution(input({ states: merged, escalations }), { escalationIds: ["E1"], action: "abort", waive: ["plan-T1"] })).code).toBe("invalid");
+  });
+
+  it("after the second @review escalation, continue needs waive (fix_budget_spent)", () => {
+    const escalations = [review("E2", "@review", ["plan-T1"], { autoEscalation: 2 })];
+    expect(refused(() => checkResolution(input({ states: merged, escalations }), { escalationIds: ["E2"], action: "continue", guidance: "again" }))).toEqual({
+      status: 400,
+      code: "fix_budget_spent",
+      message: "the fix budget is spent: waive the findings or abort",
+    });
+    expect(checkResolution(input({ states: merged, escalations }), { escalationIds: ["E2"], action: "abort" }).resolution.action).toBe("abort");
+    expect(
+      checkResolution(input({ states: merged, escalations }), { escalationIds: ["E2"], action: "continue", waive: ["plan-T1"] }).resolution.waive,
+    ).toEqual(["plan-T1"]);
+    // The first automatic escalation still takes a direction for one more pass.
+    const first = [review("E1", "@review", ["plan-T1"], { autoEscalation: 1 })];
+    expect(checkResolution(input({ states: merged, escalations: first }), { escalationIds: ["E1"], action: "continue", guidance: "g" }).resolution.action).toBe("continue");
+  });
+
+  it("isReviewAbort is true only for @tester and @review escalations", () => {
+    const abort = { escalationIds: ["E1"], action: "abort" as const };
+    expect(isReviewAbort(abort, [review("E1", "@tester", ["plan-T1"])])).toBe(true);
+    expect(isReviewAbort(abort, [review("E1", "@review", ["plan-T1"])])).toBe(true);
+    expect(isReviewAbort(abort, [review("E1", "@fixer", ["F1"])])).toBe(false);
+    expect(isReviewAbort(abort, [record("E1", "2")])).toBe(false);
+    expect(isReviewAbort({ ...abort, action: "continue" }, [review("E1", "@review", [])])).toBe(false);
+  });
+
+  it("waiversOf ties each waived id to its escalation, with the guidance or the default reason", () => {
+    const escalations = [review("E1", "@tester", ["plan-T1"]), review("E2", "@review", ["F3"])];
+    expect(waiversOf({ escalationIds: ["E1", "E2"], action: "continue", waive: ["plan-T1", "F3"] }, escalations, "t")).toEqual([
+      { findingId: "plan-T1", escalationId: "E1", reason: "waived by the arbiter", at: "t" },
+      { findingId: "F3", escalationId: "E2", reason: "waived by the arbiter", at: "t" },
+    ]);
+    expect(waiversOf({ escalationIds: ["E1"], action: "continue", waive: ["plan-T1"], guidance: " ok " }, escalations, "t")[0]!.reason).toBe("ok");
+  });
+
+  it("decisionSection names review nodes", () => {
+    const text = decisionSection({
+      escalations: [review("E1", "@review", ["plan-T1"])],
+      resolution: { escalationIds: ["E1"], action: "continue", guidance: "g" },
+      reopened: false,
+    }).join("\n");
+    expect(text).toContain("Escalation E1 (review): reason E1");
+    expect(decisionSection({ escalations: [record("E2", "2")], resolution: { escalationIds: ["E2"], action: "continue" }, reopened: false }).join("\n")).toContain("(task 2)");
+  });
+});
+
+describe("applyResolution of review escalations", () => {
+  const dirs: string[] = [];
+  afterEach(async () => {
+    for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true });
+  });
+
+  async function setup(node: string) {
+    const runDir = await mkdtemp(path.join(os.tmpdir(), "resolve-review-"));
+    dirs.push(runDir);
+    const store = new StateStore(path.join(runDir, "state.json"), {
+      runId: "r",
+      provider: "fake",
+      startingCommit: "abc",
+      integrationBranch: "graph/r",
+      humanReview: false,
+      escalation: true,
+      escalations: [{ id: "E1", node, status: "open" }],
+      tasksSource: "folder",
+      specPath: path.join(runDir, "spec.md"),
+      tasksDir: path.join(runDir, "user-tasks"),
+      hashes: { config: "", tasks: "", spec: "", reviewers: "" },
+      tasks: Object.fromEntries(TASKS.map((t) => [t.id, { status: "merged" as const, attempts: 1 }])),
+      review: initialReviewState(),
+      createdAt: "2026-01-01T00:00:00.000Z",
+    });
+    await store.save();
+    await saveEscalation(runDir, { ...record("E1", node), source: "review", round: 1, findings: ["plan-T1"] });
+    return { runDir, store };
+  }
+
+  it("writes waivers.json atomically and resolves the escalation", async () => {
+    const { runDir, store } = await setup("@review");
+    await applyResolution(runDir, store, TASKS, { escalationIds: ["E1"], action: "continue", waive: ["plan-T1"], guidance: "fine" });
+    const waivers = JSON.parse(await readFile(waiversPath(runDir), "utf8"));
+    expect(waivers).toEqual([{ findingId: "plan-T1", escalationId: "E1", reason: "fine", at: expect.any(String) }]);
+    expect((await readdir(path.dirname(waiversPath(runDir)))).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+    expect((await loadEscalations(runDir))[0]).toMatchObject({ status: "resolved" });
+    expect(store.state.escalations).toEqual([{ id: "E1", node: "@review", status: "resolved" }]);
+  });
+
+  it("an abort of @review resolves it without aborting the run", async () => {
+    const { runDir, store } = await setup("@review");
+    await applyResolution(runDir, store, TASKS, { escalationIds: ["E1"], action: "abort" });
+    expect(store.state.status).not.toBe("aborted");
+    expect(store.state.abortedBy).toBeUndefined();
+    expect(store.state.escalations).toEqual([{ id: "E1", node: "@review", status: "resolved" }]);
+  });
+
+  it("an abort of @fixer still aborts the run", async () => {
+    const { runDir, store } = await setup("@fixer");
+    await applyResolution(runDir, store, TASKS, { escalationIds: ["E1"], action: "abort" });
+    expect(store.state.status).toBe("aborted");
   });
 });

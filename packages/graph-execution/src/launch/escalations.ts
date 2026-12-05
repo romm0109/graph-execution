@@ -1,4 +1,5 @@
 import path from "node:path";
+import { nodeLabel } from "../escalation/schema.js";
 import { loadEscalations } from "../escalation/store.js";
 import { EXIT_ABORT, EXIT_SUCCESS, type ExitCode } from "../state/errors.js";
 import { findRunDir, type RunCommandOptions, stderrLine, stdoutLine } from "./resolve.js";
@@ -23,7 +24,7 @@ export async function listEscalations(opts: RunCommandOptions): Promise<ExitCode
     const reason = r.reason.replace(/\s+/g, " ").trim();
     return {
       id: r.id,
-      node: r.node === "fixer" ? "fixer" : `task ${r.node}`,
+      node: nodeLabel(r.node),
       status: r.status,
       reason: reason.length > REASON_MAX ? `${reason.slice(0, REASON_MAX - 1)}…` : reason,
     };

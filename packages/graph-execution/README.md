@@ -496,7 +496,8 @@ A resolution is JSON:
 
 - `continue` reruns the escalated task with your guidance (no task fields allowed). `change` edits, adds or removes tasks that haven't started, reopens merged tasks (they run again on top of their merged work), then reruns the escalated tasks. `abort` ends the run.
 - Changed tasks are kept in the run's own copy, `.graph-execution/<run-id>/tasks/`; your task folder is never written.
-- A refused resolution answers `400`/`409` with a code: `invalid`, `graph`, `duplicate_id`, `not_open`, `task_started` (the task started meanwhile), `not_merged`. Redraft it and try again.
+- `waive` (with `continue`, on review escalations only) lists finding ids, such as `plan-T1`, that no longer block. See "Review escalations" below.
+- A refused resolution answers `400`/`409` with a code: `invalid`, `graph`, `duplicate_id`, `not_open`, `task_started` (the task started meanwhile), `not_merged`, `invalid_waive`, `unknown_finding`, `fix_budget_spent`. Redraft it and try again.
 
 From the command line:
 
@@ -504,6 +505,8 @@ From the command line:
 - `graph-execution resolve [--run <id>] --file <resolution.json>` applies a resolution. On a live run it goes through the run page and prints `resolved E1: task 2 requeued`. On a stopped run it is applied on disk and prints `resolved E1; continue with graph-execution --resume --run <id>`. Exit 0 applied, 1 refused, 2 usage error or unknown run.
 
 Escalation is forced off in suite feature runs in this version.
+
+**Review escalations.** In the review phase a failing test case no longer ends the run without a decision. The live tester escalates a test plan case that contradicts the spec, or needs behaviour the spec doesn't describe (node `@tester`): it reports the case `blocked`, finishes the round, and no fix pass starts until the escalation is resolved. The fixer escalates a finding it can't fix without contradicting the spec (node `@fixer`). When the fix passes are spent with a blocking finding still open, the engine escalates itself (node `@review`) instead of ending the review failed. A resolution can waive findings with `"waive": ["plan-T1"]`: a waived case is reported as `waived` with its reason (the guidance), never as `pass`, and it no longer blocks. Waivers are kept in `.graph-execution/<run-id>/reviews/waivers.json` and survive `--resume`. `continue` with guidance on an `@review` escalation runs exactly one more fix pass. A review escalates on its own at most twice; after the second, only `waive` or `abort` are accepted (`fix_budget_spent`). `abort` on a `@tester` or `@review` escalation ends the review failed (exit 1, like an exhausted review) rather than aborting the run. With `--no-escalation`, in suite review phases, or with `--human`, the review behaves as before. Escalation records carry `findings` (the ids a resolution may waive) and, for `@tester`, `cases`; the run page shows the findings as checkboxes with **Waive selected**.
 
 ## The review loop
 

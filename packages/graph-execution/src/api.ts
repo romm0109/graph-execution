@@ -56,7 +56,20 @@ export {
   type OutputBatcher,
 } from "./terminal/index.js";
 // Escalations and their resolutions (docs/prd/escalation.md): the CLI and the closed harness resolve through these.
-export { escalationFileSchema, escalationRecordSchema, type EscalationFile, type EscalationRecord } from "./escalation/schema.js";
+export {
+  escalationFileSchema,
+  escalationRecordSchema,
+  testerEscalationFileSchema,
+  REVIEW_NODE,
+  isFixerNode,
+  isReviewNode,
+  type EscalationFile,
+  type EscalationRecord,
+  type TesterEscalationFile,
+} from "./escalation/schema.js";
+export { loadWaivers, waiversPath, waiverSchema, type Waiver } from "./escalation/waivers.js";
+// Test plan verdicts (`pass`, `fail`, `blocked`, `waived`) and their counts, for hosts that show a run's results.
+export { planStats, verdictSchema, type PlanStats, type Verdict } from "./review/report.js";
 export { loadEscalations } from "./escalation/store.js";
 export {
   resolutionSchema,
@@ -64,5 +77,6 @@ export {
   applyResolution,
   applyResolutionOffline,
   ResolutionError,
+  isReviewAbort,
   type Resolution,
 } from "./escalation/resolve.js";

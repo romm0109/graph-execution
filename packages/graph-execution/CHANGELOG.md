@@ -7,9 +7,12 @@
 - `graph-execution/graph` and `graph-execution/graph.css`: the run page's task graph as a public browser module, with `mountGraph(host, options)` (`update`, `fit`, `destroy`), a read-only mode, timers and keyboard shortcuts scoped to the host, `ge-` prefixed classes and documented CSS custom properties. See README › Embedding the graph.
 - `readRunGraph(runDir)` in `graph-execution/api`: the `GraphData` the live web view draws, read from the run directory by any process, while the run is live and after it ended, without the lock. Runs now keep `<runDir>/graph.json` up to date for it. The node ids (`@gate`, `@gate-fixer`, `@reviewer`, `@tester`, `@<reviewer id>`, `@fixer`, `@human`, `@merge`, and task ids) are public API. See README › Reading the graph from another process.
 - `--config <file>`: read that config file instead of `graph-execution.config.json` at the repo root, with the same validation. It is saved with the run; `--resume` reads it again and refuses the flag.
+- Review escalations (docs/prd/done/test-escalation.md): the live tester escalates a test plan case that contradicts the spec (node `@tester`), and an exhausted review escalates instead of failing (node `@review`, at most twice per review phase, one extra fix pass after "fix with guidance"). Resolutions take `waive: [<finding id>]`; a waived case gets the new verdict `waived`, counted apart in the summary and in `planStats`, and is kept in `<runDir>/reviews/waivers.json`. New refusal codes `invalid_waive`, `unknown_finding` and `fix_budget_spent`. The run page's Decision tab lists the findings with **Waive selected**.
 
 ### Changed
 
+- The review-phase fixer's escalation node is now `@fixer` (records saved as `fixer` are still read). Escalation records and the `escalation:open` event carry `findings`, and `cases` for `@tester`; `source` can be `tester` or `review`.
+- An `abort` resolution of a `@tester` or `@review` escalation ends the review as exhausted (exit 1) instead of aborting the run.
 - The run page's human review node and its card's second line now come from the server's graph (`GET /state`), the same code `readRunGraph` uses. Its nodes carry a `detail` field.
 
 ## 2.0.5 (2026-11-15)

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { errorText, escalationApi, lineDiff, summarizeDraft } from "./escalation.js";
+import { errorText, escalationApi, isReviewNode, lineDiff, nodeName, summarizeDraft } from "./escalation.js";
 
 const tasks = [
   { id: "1", content: "Set up the base.", dependencies: [] },
@@ -112,5 +112,16 @@ describe("lineDiff", () => {
   it("handles empty sides", () => {
     expect(lineDiff("x", "", "").hunks).toEqual([]);
     expect(lineDiff("x", "", "new").hunks[0]!.lines).toEqual([{ kind: "add", new: 1, text: "new" }]);
+  });
+});
+
+describe("review escalations", () => {
+  it("names the nodes", () => {
+    expect(["@tester", "@fixer", "fixer", "@review", "2"].map(nodeName)).toEqual(["live tester", "fixer", "fixer", "review", "task 2"]);
+    expect(["@tester", "@fixer", "fixer", "@review", "2"].map(isReviewNode)).toEqual([true, true, true, true, false]);
+  });
+  it("summarizes a waive", () => {
+    const rows = summarizeDraft({ escalationIds: ["E1"], action: "continue", guidance: "ok", waive: ["plan-T1"] }, tasks);
+    expect(rows.at(-1)).toEqual({ kind: "waive", ids: ["plan-T1"] });
   });
 });
