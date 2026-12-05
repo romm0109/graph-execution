@@ -172,7 +172,7 @@ export interface CommentOutcome {
   fixerNote?: string;
   verdict?: "addressed" | "not_addressed";
   evidence?: string;
-  liveCheck?: { verdict: "pass" | "fail" | "blocked"; evidence?: string };
+  liveCheck?: { verdict: "pass" | "fail" | "blocked" | "waived"; evidence?: string };
 }
 
 /** The report of `dir` (a round's reports) that answered the human comments: the first one with a `comments` array. */

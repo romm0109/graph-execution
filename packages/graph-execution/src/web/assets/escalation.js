@@ -3,13 +3,13 @@
 import { renderDiff } from "./diff.js";
 
 /** @typedef {{id: string, question: string, context?: string, suggestedOptions?: string[]}} Question */
-/** @typedef {{id: string, node: string, status: string, reason: string, evidence: string, questions: Question[], source?: string, branch?: string}} Escalation */
+/** @typedef {{id: string, node: string, status: string, reason: string, evidence: string, questions: Question[], source?: string, branch?: string, findings?: string[], cases?: string[]}} Escalation */
 /** @typedef {{id: string, content: string, dependencies: string[], validate?: unknown}} Task */
 /**
  * @typedef {{escalationIds: string[], action: "continue" | "change" | "abort", guidance?: string,
  *   answers?: {escalationId: string, questionId: string, answer: string}[],
  *   editTasks?: {id: string, content?: string, dependencies?: string[], validate?: unknown}[],
- *   addTasks?: Task[], removeTasks?: string[], reopen?: string[]}} Resolution
+ *   addTasks?: Task[], removeTasks?: string[], reopen?: string[], waive?: string[]}} Resolution
  */
 /**
  * @typedef {{kind: "action", text: string}
@@ -18,8 +18,20 @@ import { renderDiff } from "./diff.js";
  *   | {kind: "edit", id: string, before: string, after: string, depsBefore: string[], depsAfter: string[], validate: boolean, missing: boolean}
  *   | {kind: "add", id: string, content: string, dependencies: string[]}
  *   | {kind: "remove", id: string}
- *   | {kind: "reopen", id: string}} SummaryRow
+ *   | {kind: "reopen", id: string}
+ *   | {kind: "waive", ids: string[]}} SummaryRow
  */
+
+/** How an escalation's node is named: `fixer`, `live tester`, `review` or `task <id>`. @param {string} node */
+export function nodeName(node) {
+  if (node === "@fixer" || node === "fixer") return "fixer";
+  if (node === "@tester") return "live tester";
+  if (node === "@review") return "review";
+  return "task " + node;
+}
+
+/** True for the review-phase escalations, whose findings a resolution may waive. @param {string} node */
+export const isReviewNode = (node) => node === "@fixer" || node === "fixer" || node === "@tester" || node === "@review";
 
 /** URLs of the escalation routes, relative to the page so it also works under a proxy sub-path. @param {string} [prefix] */
 export function escalationApi(prefix = "") {
@@ -124,6 +136,7 @@ export function summarizeDraft(draft, tasksBefore) {
   for (const t of draft.addTasks || []) rows.push({ kind: "add", id: t.id, content: t.content, dependencies: [...(t.dependencies || [])] });
   for (const id of draft.removeTasks || []) rows.push({ kind: "remove", id });
   for (const id of draft.reopen || []) rows.push({ kind: "reopen", id });
+  if (draft.waive && draft.waive.length) rows.push({ kind: "waive", ids: [...draft.waive] });
   return rows;
 }
 
@@ -207,6 +220,8 @@ export function mountEscalation(tabEl, footerEl, { id, runId, onDone, onSelect, 
   let openSig = "";
   let loadError = "";
   let busy = false;
+  /** The findings checked to waive, kept across renders. @type {Set<string>} */
+  const waiveSel = new Set();
   const barErr = para("err", "");
 
   /** @param {string} url */
@@ -327,9 +342,15 @@ export function mountEscalation(tabEl, footerEl, { id, runId, onDone, onSelect, 
     }
   }
 
+  /** The draft with the checked findings added to its `waive` (a `continue` draft only). @param {Resolution} d */
+  function withWaive(d) {
+    if (d.action !== "continue" || waiveSel.size === 0) return d;
+    return { ...d, waive: [...new Set([...(d.waive || []), ...waiveSel])] };
+  }
+
   function renderBar() {
     const valid = !!(draft && draft.draft) && !(draft && draft.error);
-    const apply = button("Apply resolution", () => { if (draft && draft.draft) post(draft.draft); });
+    const apply = button("Apply resolution", () => { if (draft && draft.draft) post(withWaive(draft.draft)); });
     apply.id = "apply-resolution";
     apply.className = "primary";
     apply.disabled = !valid || busy;
@@ -343,13 +364,23 @@ export function mountEscalation(tabEl, footerEl, { id, runId, onDone, onSelect, 
     abort.className = "abort";
     abort.disabled = busy;
     const bar = div("rvbar escbar");
-    bar.append(apply, abort);
+    const rec = records.find((r) => r.id === id);
+    if (rec && isReviewNode(rec.node) && rec.findings && rec.findings.length) {
+      const waive = button("Waive selected", () => {
+        const guidance = draft && draft.draft && draft.draft.guidance ? draft.draft.guidance : undefined;
+        post({ escalationIds: [id], action: "continue", waive: [...waiveSel], ...(guidance ? { guidance } : {}) });
+      });
+      waive.id = "waive-findings";
+      waive.disabled = busy || waiveSel.size === 0;
+      waive.title = "Accept the current behaviour: the checked findings no longer block, reported as waived";
+      bar.append(apply, waive, abort);
+    } else bar.append(apply, abort);
     footerEl.replaceChildren(bar, barErr);
   }
 
   /** @param {Escalation} rec */
   function renderRecord(rec) {
-    const who = rec.node === "fixer" ? "(fixer)" : "(task " + rec.node + ")";
+    const who = "(" + nodeName(rec.node) + ")";
     /** @type {HTMLElement[]} */
     const kids = [heading("Decision needed — " + rec.id + " " + who), para("reason", rec.reason)];
     kids.push(heading("Evidence"), para("evidence", rec.evidence));
@@ -371,6 +402,26 @@ export function mountEscalation(tabEl, footerEl, { id, runId, onDone, onSelect, 
       list.append(li);
     }
     kids.push(list);
+    if (isReviewNode(rec.node) && rec.findings && rec.findings.length) {
+      kids.push(heading("Findings"));
+      const box = div("findings");
+      for (const f of rec.findings) {
+        const label = document.createElement("label");
+        label.className = "waive";
+        const check = document.createElement("input");
+        check.type = "checkbox";
+        check.dataset.finding = f;
+        check.checked = waiveSel.has(f);
+        check.addEventListener("change", () => {
+          if (check.checked) waiveSel.add(f);
+          else waiveSel.delete(f);
+          renderBar();
+        });
+        label.append(check, " Waive " + f);
+        box.append(label);
+      }
+      kids.push(box);
+    }
     return kids;
   }
 
@@ -379,7 +430,7 @@ export function mountEscalation(tabEl, footerEl, { id, runId, onDone, onSelect, 
     if (!others.length) return [];
     const box = div("others");
     for (const o of others) {
-      const b = button(o.id + " · " + (o.node === "fixer" ? "fixer" : "task " + o.node) + ": " + o.reason, () => { if (onSelect) onSelect(o.id); });
+      const b = button(o.id + " · " + nodeName(o.node) + ": " + o.reason, () => { if (onSelect) onSelect(o.id); });
       b.className = "link";
       b.dataset.escalation = o.id;
       box.append(b);
@@ -429,6 +480,7 @@ export function mountEscalation(tabEl, footerEl, { id, runId, onDone, onSelect, 
       }
       case "remove": return Object.assign(div("task remove", "Remove task " + row.id), { title: "removed from the run" });
       case "reopen": return div("task reopen", "Reopen task " + row.id + " (it runs again on top of the current result)");
+      case "waive": return div("waive", "Waive " + row.ids.join(", ") + " (no longer blocking; reported as waived)");
     }
     return div("");
   }

@@ -109,3 +109,17 @@ describe("testerPrompt", () => {
     expect(prompt).toContain("`cases` is required");
   });
 });
+
+describe("testerPrompt escalation", () => {
+  it("tells the tester how to escalate a case only when it has an escalation file", () => {
+    const withPlan = { ...ctx, testPlan: plan };
+    const text = testerPrompt(withPlan, 0, "/r/tester.json", undefined, undefined, "/run/escalations/inbox/tester-r0-a0.json");
+    expect(text).toContain("If a test plan case contradicts the specification, or needs behaviour the specification doesn't describe");
+    expect(text).toContain("`/run/escalations/inbox/tester-r0-a0.json`");
+    expect(text).toContain('"cases": ["P1"]');
+    expect(text).toContain("A case that fails because the code is wrong is a `fail`, as before.");
+    expect(testerPrompt(withPlan, 0, "/r/tester.json")).not.toContain("contradicts the specification");
+    // No plan, no cases to escalate.
+    expect(testerPrompt(ctx, 0, "/r/tester.json", undefined, undefined, "/x.json")).not.toContain("contradicts the specification");
+  });
+});

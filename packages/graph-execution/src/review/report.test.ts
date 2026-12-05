@@ -4,6 +4,8 @@ import {
   type CaseResult,
   applyReviewerRules,
   applyTestPlan,
+  applyWaivers,
+  restoreEscalated,
   checkCommentVerdicts,
   checkPlanCases,
   coerceReport,
@@ -343,8 +345,9 @@ describe("planStats", () => {
       { id: "P2", verdict: "pass" },
       { id: "P3", verdict: "fail" },
       { id: "P4", verdict: "blocked" },
+      { id: "P5", verdict: "waived", evidence: "accepted" },
     ];
-    expect(planStats(tester(cases))).toEqual({ total: 4, passed: 2, failed: 1, blocked: 1 });
+    expect(planStats(tester(cases))).toEqual({ total: 5, passed: 2, failed: 1, blocked: 1, waived: 1 });
   });
 });
 
@@ -407,5 +410,58 @@ describe("applyReviewerRules", () => {
     const out = applyReviewerRules(report([f("F1", "blocker"), f("F2", "major")]), { id: "security", blockAt: "blocker" });
     expect(out.blockAt).toBe("blocker");
     expect(openBlocking(out).map((x) => x.id)).toEqual(["security-F1"]);
+  });
+});
+
+describe("waived verdicts (docs/prd/test-escalation.md)", () => {
+  const plan: TestPlan = {
+    cases: [
+      { id: "A", title: "Must A", steps: ["s"], expected: "e", priority: "must" },
+      { id: "B", title: "Should B", steps: ["s"], expected: "e", priority: "should" },
+    ],
+  };
+  const rep = (cases: CaseResult[], extra: Partial<Report> = {}): Report => ({ round: 0, reviewer: "tester", findings: [], cases, ...extra });
+  const r = (id: string, verdict: CaseResult["verdict"]): CaseResult => ({ id, verdict, evidence: `ev ${id}` });
+  const waiver = (findingId: string, reason = "accepted") => ({ findingId, escalationId: "E1", reason, at: "t" });
+
+  it("treats a tester's own waived verdict as fail", () => {
+    const out = applyTestPlan(rep([r("A", "waived"), r("B", "pass")]), plan);
+    expect(out.cases?.[0]).toMatchObject({ id: "A", verdict: "fail" });
+    expect(out.findings.find((f) => f.id === "plan-A")?.severity).toBe("blocker");
+  });
+
+  it("gives a waived case the verdict waived with the reason, and no finding", () => {
+    const out = applyTestPlan(rep([r("A", "fail"), r("B", "pass")]), plan, undefined, { waivers: [waiver("plan-A", "The Paused card is right")] });
+    expect(out.cases?.[0]).toMatchObject({ id: "A", verdict: "waived", evidence: "The Paused card is right", title: "Must A" });
+    expect(out.findings).toEqual([]);
+    const notRun = applyTestPlan(rep([], { notes: ["live test not performed: no server"] }), plan, undefined, { waivers: [waiver("plan-A")] });
+    expect(notRun.cases?.map((c) => c.verdict)).toEqual(["waived", "blocked"]);
+  });
+
+  it("keeps an escalated case's finding open but minor", () => {
+    const out = applyTestPlan(rep([r("A", "blocked"), r("B", "pass")]), plan, undefined, { escalated: new Set(["A"]) });
+    expect(out.findings).toEqual([expect.objectContaining({ id: "plan-A", severity: "minor", status: "open" })]);
+    expect(openBlocking(out)).toEqual([]);
+    expect(restoreEscalated(out, ["A"]).findings[0]!.severity).toBe("major");
+    const failing = applyTestPlan(rep([r("A", "fail"), r("B", "pass")]), plan, undefined, { escalated: new Set(["A"]) });
+    expect(restoreEscalated(failing, ["A"]).findings[0]!.severity).toBe("blocker");
+    expect(restoreEscalated(failing, [])).toBe(failing);
+  });
+
+  it("openBlocking skips waived ids", () => {
+    const out = applyTestPlan(rep([r("A", "fail"), r("B", "fail")]), plan);
+    expect(openBlocking(out).map((f) => f.id)).toEqual(["plan-A", "plan-B"]);
+    expect(openBlocking(out, new Set(["plan-A"])).map((f) => f.id)).toEqual(["plan-B"]);
+  });
+
+  it("applyWaivers rewrites a finished report, idempotently", () => {
+    const own = { id: "F1", severity: "major" as const, description: "Bad", failureScenario: "x", status: "open" as const };
+    const out = applyTestPlan(rep([r("A", "fail"), r("B", "pass")], { findings: [own] }), plan);
+    const waivers = [waiver("plan-A", "fine"), waiver("F1", "known")];
+    const done = applyWaivers(out, waivers);
+    expect(done.cases?.[0]).toMatchObject({ verdict: "waived", evidence: "fine" });
+    expect(done.findings).toEqual([{ ...own, severity: "minor", description: "Bad (waived: known)" }]);
+    expect(applyWaivers(done, waivers)).toBe(done);
+    expect(applyWaivers(out, [])).toBe(out);
   });
 });

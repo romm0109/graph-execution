@@ -58,10 +58,22 @@ export const reviewStateSchema = z.object({
   humanRound: z.number().int().min(0).default(0),
   /** Review round where the current `fixPasses` budget started (a later slice moves it after each human round). */
   budgetBase: z.number().int().min(0).default(0),
+  /** `@review` escalations opened so far in this review phase (at most 2, docs/prd/test-escalation.md). */
+  autoEscalations: z.number().int().min(0).default(0),
+  /** `exhausted`: a resolution aborted the review (`@tester`, `@review`); `done` then ends it with exit 1. */
+  ended: z.enum(["exhausted"]).optional(),
 });
 export type ReviewState = z.infer<typeof reviewStateSchema>;
 
-export const initialReviewState = (): ReviewState => ({ phase: "validate", round: 0, validationRounds: 0, reports: {}, humanRound: 0, budgetBase: 0 });
+export const initialReviewState = (): ReviewState => ({
+  phase: "validate",
+  round: 0,
+  validationRounds: 0,
+  reports: {},
+  humanRound: 0,
+  budgetBase: 0,
+  autoEscalations: 0,
+});
 
 /** `.graph-execution/<run-id>/state.json` */
 export const stateSchema = z.object({

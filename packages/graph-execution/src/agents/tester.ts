@@ -35,6 +35,11 @@ export interface LiveTesterOptions {
   reviewer?: PromptReviewer;
   /** Creates and removes the throwaway checkout (a multi-repo workspace); a detached worktree of `repo` when omitted. */
   checkout?: Pick<ReviewWorkspace, "addCheckout" | "removeCheckout">;
+  /**
+   * Where the tester may escalate test plan cases that contradict the spec (docs/prd/test-escalation.md); set only when
+   * the run escalates and the round has a test plan. The review phase reads it once the tester has finished.
+   */
+  escalationFile?: string;
 }
 
 export const testerReportPath = (runDir: string, round: number): string => reviewReportPath(runDir, round, "tester");
@@ -56,6 +61,7 @@ export function testerPrompt(
   reportPath: string,
   previous?: Report,
   reviewer: PromptReviewer = BUILTIN_REVIEWERS[1]!,
+  escalationFile?: string,
 ): string {
   const how = repoText(ctx, reviewer.repoFile);
   const out = [
@@ -117,6 +123,7 @@ export function testerPrompt(
       "- `fail` and `blocked` need concrete `evidence`: the requests, inputs, output or steps and what went wrong. Give evidence for `pass` too, briefly.",
       "- Do not add findings for failed test plan cases: the tool creates them from your verdicts. Keep testing beyond the plan and report other problems as findings, as before.",
     );
+    if (escalationFile) out.push(`- ${testerEscalationInstruction(escalationFile, plan.cases[0]!.id)}`);
   }
   if (previous) {
     out.push(
@@ -183,6 +190,16 @@ export function testerPrompt(
   return out.join("\n");
 }
 
+/** The test plan paragraph that lets the live tester escalate a case that contradicts the spec. */
+export const testerEscalationInstruction = (file: string, exampleCase = "T1"): string =>
+  "If a test plan case contradicts the specification, or needs behaviour the specification doesn't describe, don't " +
+  "report it as `fail`. Report it as `blocked`, with evidence that quotes both conflicting parts (the case and the " +
+  "spec, with their headings), and escalate it: write this JSON to " +
+  `\`${file}\`: ` +
+  `\`{"reason": …, "evidence": …, "cases": ["${exampleCase}"], "questions": [{"id": "q1", "question": …, "suggestedOptions": […]}]}\`. ` +
+  "Escalate only for this. A case that fails because the code is wrong is a `fail`, as before. Keep testing every " +
+  "other case, and finish the report.";
+
 /** Runs the live tester (PRD §7.5) in its own throwaway worktree; see `runReviewAgent`. */
 export function runLiveTester(opts: LiveTesterOptions): Promise<Report> {
   const reportPath = testerReportPath(opts.runDir, opts.round);
@@ -191,6 +208,6 @@ export function runLiveTester(opts: LiveTesterOptions): Promise<Report> {
     kind: "tester",
     type: "tester",
     plan: opts.context.testPlan,
-    prompt: testerPrompt(opts.context, opts.round, reportPath, opts.previous, opts.reviewer),
+    prompt: testerPrompt(opts.context, opts.round, reportPath, opts.previous, opts.reviewer, opts.escalationFile),
   });
 }

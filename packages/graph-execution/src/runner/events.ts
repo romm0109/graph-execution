@@ -111,8 +111,18 @@ export interface RunEventMap {
    * (`validating` again), of `rounds`.
    */
   "task:status": { taskId: string; status: "validating" | "merging" | "fixing" | "escalated"; round?: number; rounds?: number };
-  /** A task (or the fixer) escalated: escalation `id` is open and its branch of the graph waits for a decision. */
-  "escalation:open": { id: string; node: string; source: "agent" | "validation" };
+  /**
+   * A task, the fixer (`@fixer`), the live tester (`@tester`) or the review itself (`@review`) escalated: escalation
+   * `id` is open and its branch of the graph waits for a decision. `findings` are the finding ids a resolution may
+   * waive; `cases` the test plan cases the tester escalated.
+   */
+  "escalation:open": {
+    id: string;
+    node: string;
+    source: "agent" | "validation" | "tester" | "review";
+    findings?: string[];
+    cases?: string[];
+  };
   /** A resolution closed escalations `ids`; `action` is the resolution's action. */
   "escalation:resolved": { ids: string[]; action: string };
   /** Escalation `id`'s advisor terminal started (`running`), or its process ended or was stopped (`exited`). */

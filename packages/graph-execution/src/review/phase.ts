@@ -21,8 +21,18 @@ import {
   RestartTasksError,
   RetriesExhaustedError,
 } from "../state/errors.js";
-import { inboxPath } from "../escalation/store.js";
-import type { EscalationFile, EscalationRecord } from "../escalation/schema.js";
+import { inboxPath, loadEscalations, readInbox, removeInbox } from "../escalation/store.js";
+import {
+  type EscalationFile,
+  type EscalationRecord,
+  nodeLabel,
+  REVIEW_NODE,
+  type TesterEscalationFile,
+  testerEscalationFileSchema,
+} from "../escalation/schema.js";
+import { decisionSection, resolutionSchema } from "../escalation/resolve.js";
+import { loadWaivers, type Waiver, waivedIds } from "../escalation/waivers.js";
+import type { TestPlan } from "../graph/testPlan.js";
 import type { ReviewChoice } from "../runner/retry-hub.js";
 import { initialReviewState, type ReviewState } from "../state/state.js";
 import { writeValidationLog } from "../validate/commands.js";
@@ -31,8 +41,11 @@ import { allComments, applyCommentVerdicts, type Comment, commentFindingId, live
 import {
   applyReviewerRules,
   applyTestPlan,
+  applyWaivers,
+  restoreEscalated,
   countBySeverity,
   countFixed,
+  type Finding,
   readReport,
   openBlocking,
   type Report,
@@ -60,7 +73,30 @@ export interface FixerEscalation {
    * while the run was stopped (`graph-execution resolve` offline), so the rerun pass keeps the guidance.
    */
   resolved?(round: number): Promise<string[] | undefined>;
+  /** Saves `E<n>` (node `@tester`, source `tester`) for the live tester's valid escalation file of round `round`. */
+  recordTester?(file: TesterEscalationFile, round: number): Promise<EscalationRecord>;
+  /** Saves the engine's own escalation (node `@review`, source `review`) once the fix passes are spent. */
+  recordReview?(input: ReviewEscalationInput): Promise<EscalationRecord>;
+  /** Waits for the next applied resolution, whichever it resolved; false after a quit. */
+  next?(): Promise<boolean>;
 }
+
+/** The engine's own escalation when a review's fix passes are spent (docs/prd/test-escalation.md). */
+export interface ReviewEscalationInput {
+  reason: string;
+  evidence: string;
+  questions: EscalationFile["questions"];
+  findings: string[];
+  round: number;
+  /** 1 for the review phase's first automatic escalation, 2 for its second. */
+  autoEscalation: number;
+}
+
+/** At most this many `@review` escalations per review phase; after the last one only `waive` or `abort` are accepted. */
+export const MAX_AUTO_ESCALATIONS = 2;
+
+/** What a resolution of a review escalation (`@tester`, `@review`) decided. */
+export type ReviewEscalationChoice = { action: "continue"; decision: string[] } | { action: "abort" };
 
 export interface ReviewPhaseOptions {
   provider: Provider;
@@ -153,10 +189,21 @@ export async function runReviewPhase(given: ReviewPhaseOptions): Promise<ReviewP
   const reviewers = opts.reviewers ?? BUILTIN_REVIEWERS;
   let progress: ReviewState = { ...initialReviewState(), ...opts.progress };
   const keep = () => ({ humanRound: progress.humanRound, budgetBase: progress.budgetBase });
-  const save = async (next: ReviewState): Promise<void> => {
-    progress = next;
-    await opts.onProgress?.(next);
+  /** Saves the next step; `autoEscalations` carries over unless `next` sets it. */
+  const save = async (next: Omit<ReviewState, "autoEscalations"> & { autoEscalations?: number }): Promise<void> => {
+    progress = { ...next, autoEscalations: next.autoEscalations ?? progress.autoEscalations };
+    await opts.onProgress?.(progress);
   };
+  const escalation = opts.escalation;
+  /** Findings a resolution waived (`reviews/waivers.json`): they never block. Reloaded after every resolution. */
+  let waivers: Waiver[] = escalation ? await loadWaivers(opts.runDir) : [];
+  let waived = waivedIds(waivers);
+  const reloadWaivers = async (): Promise<void> => {
+    waivers = await loadWaivers(opts.runDir);
+    waived = waivedIds(waivers);
+  };
+  const blockingOf = (reports: readonly Report[]) => reports.flatMap((r) => openBlocking(r, waived));
+  const testerReviewer = reviewers.find((r) => r.type === "tester");
 
   // Rounds finished before a resume are read back from their reports.
   // A review restarted by an escalation's change validates again at its new round, after the earlier rounds.
@@ -197,19 +244,81 @@ export async function runReviewPhase(given: ReviewPhaseOptions): Promise<ReviewP
         const after =
           round === 0 ? undefined : { previous: rounds[round - 1]!, fixerSummary: await readFixerSummaries(opts.runDir, round) };
         opts.events?.emit("review:start", { round });
-        const reports = await reviewRound(opts, round, after, progress.humanRound, reviewers, async (kind, file, reused) => {
+        let reports = await reviewRound(opts, round, after, progress.humanRound, reviewers, waivers, async (kind, file, reused) => {
           await opts.onReportOrigin?.(kind, reused ? "reused" : "reran");
           if (progress.reports[kind] !== file) await save({ ...progress, reports: { ...progress.reports, [kind]: file } });
         });
         rounds.push(reports);
         opts.events?.emit("review:end", { round, reports });
-        const open = reports.flatMap(openBlocking);
-        if (open.length > 0 && round - progress.budgetBase >= config.fixPasses) {
+        /** The round's reports again, once a resolution waived findings or sent escalated cases back to the fixer. */
+        const settle = async (restore: readonly string[]): Promise<void> => {
+          await reloadWaivers();
+          reports = await settleRound(opts, round, reports, restore, waivers);
+          rounds[rounds.length - 1] = reports;
+        };
+        if (escalation) {
+          // Waivers saved before this round (a resume, or a fixer escalation's resolution) apply to it as well.
+          if (waivers.length > 0) await settle([]);
+          // A case the live tester escalated waits for its decision before any fix pass.
+          const tester = await latestOf(opts.runDir, REVIEW_NODE.tester, round);
+          if (tester) {
+            const agent = testerReviewer ? reviewerAgent(testerReviewer.id) : "tester";
+            const label = reviewerLabel(testerReviewer?.id ?? "tester", round);
+            const choice = await decideReview(opts, tester, { agent, label });
+            if (choice.action === "abort") {
+              log(`${tester.id}: the review was stopped; it ends with the open findings`);
+              await save({ phase: "done", round, validationRounds: 0, reports: progress.reports, ...keep(), ended: "exhausted" });
+              break;
+            }
+            await settle(tester.cases ?? []);
+          }
+        }
+        const open = blockingOf(reports);
+        const spent = round - progress.budgetBase >= config.fixPasses;
+        if (open.length > 0 && spent) {
           log(
             `${open.length} open blocker/major finding(s) remain on ${ws.label} after ${config.fixPasses} fix pass(es)`,
           );
         }
-        if (open.length === 0 || round - progress.budgetBase >= config.fixPasses) {
+        if (open.length > 0 && spent && !opts.human && escalation?.recordReview) {
+          // The fix passes are spent: the engine escalates (at most twice per review phase) instead of failing.
+          let record = await latestOf(opts.runDir, REVIEW_NODE.review, round);
+          if (!record && progress.autoEscalations < MAX_AUTO_ESCALATIONS) {
+            record = await escalation.recordReview(
+              reviewEscalation(open, round, progress.autoEscalations + 1, config.fixPasses, await readFixerSummaries(opts.runDir, round)),
+            );
+          }
+          if (record) {
+            const n = Math.max(progress.autoEscalations, record.autoEscalation ?? 1);
+            if (n !== progress.autoEscalations) await save({ ...progress, autoEscalations: n });
+            const choice = await decideReview(opts, record);
+            if (choice.action === "abort") {
+              log(`${record.id}: the review was stopped; it ends with the open findings`);
+              await save({ phase: "done", round, validationRounds: 0, reports: progress.reports, ...keep(), ended: "exhausted" });
+              break;
+            }
+            await settle([]);
+            const still = blockingOf(reports);
+            if (still.length > 0 && (record.autoEscalation ?? 1) < MAX_AUTO_ESCALATIONS) {
+              // Exactly one more fix pass, with the decision; the next review escalates again if it still fails.
+              log(`${record.id}: one more fix pass`);
+              const fixBase = await ws.head();
+              await save({
+                phase: "fix",
+                round: round + 1,
+                validationRounds: 0,
+                reports: {},
+                fixBase,
+                humanRound: progress.humanRound,
+                budgetBase: round + 1 - config.fixPasses,
+              });
+              break;
+            }
+            await save({ phase: "done", round, validationRounds: 0, reports: progress.reports, ...keep() });
+            break;
+          }
+        }
+        if (open.length === 0 || spent) {
           if (opts.human) {
             await save({
               phase: "human",
@@ -230,20 +339,23 @@ export async function runReviewPhase(given: ReviewPhaseOptions): Promise<ReviewP
         const pass = progress.round;
         const reports = rounds[pass - 1]!;
         const n = pass - progress.budgetBase;
-        log(`${reports.flatMap(openBlocking).length} open blocker/major finding(s); fix pass ${n}/${config.fixPasses}`);
+        log(`${blockingOf(reports).length} open blocker/major finding(s); fix pass ${n}/${config.fixPasses}`);
         opts.events?.emit("fix:start", { pass: n, passes: config.fixPasses });
         const comments = progress.humanRound > 0 ? openComments(await allComments(opts.runDir, progress.humanRound)) : [];
-        const escalation = opts.escalation;
+        // The decision on the previous round's `@tester` or `@review` escalation goes to this pass's fixer.
+        const fromReview = escalation ? await reviewDecision(opts.runDir, pass - 1) : [];
+        const withReview = (lines: string[] | undefined): string[] | undefined =>
+          fromReview.length > 0 || lines ? [...fromReview, ...(lines ?? [])] : undefined;
         /** Waits for the fixer's open escalation; returns the decision to rerun the pass with. */
         const decide = async (): Promise<string[]> => {
           opts.events?.emit("agent:status", { agent: "fixer", status: "escalated", label: fixerLabel(pass) });
           const choice = await waitEscalation(opts);
           if (choice.action === "continue") return choice.decision;
           // Reopened or added tasks run first; then the review starts over at this round with a fresh fix budget.
-          await save({ phase: "validate", round: pass, validationRounds: 0, reports: {}, humanRound: progress.humanRound, budgetBase: pass });
+          await save({ phase: "validate", round: pass, validationRounds: 0, reports: {}, humanRound: progress.humanRound, budgetBase: pass, autoEscalations: 0 });
           throw new RestartTasksError();
         };
-        let decision = escalation && (await escalation.open?.()) ? await decide() : await escalation?.resolved?.(pass);
+        let decision = withReview(escalation && (await escalation.open?.()) ? await decide() : await escalation?.resolved?.(pass));
         for (;;) {
           try {
             await fixPass(opts, pass, reports, reviewers, progress.fixBase, comments, (validationRounds) => save({ ...progress, validationRounds }), decision);
@@ -252,7 +364,7 @@ export async function runReviewPhase(given: ReviewPhaseOptions): Promise<ReviewP
             if (!(err instanceof EscalatedError) || !escalation) throw err;
             // The pass waits at `fix`: a resume returns to the wait, a `continue` reruns the pass from its base.
             await save({ ...progress, validationRounds: 0 });
-            decision = await decide();
+            decision = withReview(await decide());
           }
         }
         opts.events?.emit("fix:end", { pass });
@@ -262,7 +374,7 @@ export async function runReviewPhase(given: ReviewPhaseOptions): Promise<ReviewP
       case "human": {
         const reports = rounds.at(-1) ?? [];
         const notes = reports.flatMap((r) => r.notes ?? []);
-        const allBlocking = reports.flatMap(openBlocking);
+        const allBlocking = blockingOf(reports);
         const humanRound = progress.humanRound;
         showPhase({ phase: "human", round: humanRound });
         await startHumanRound(opts.runDir, humanRound, ws.base, await ws.head());
@@ -328,7 +440,7 @@ export async function runReviewPhase(given: ReviewPhaseOptions): Promise<ReviewP
         if (opts.validateOnly) return { exitCode: EXIT_SUCCESS, reports: [], rounds: [], notes: [] };
         const reports = rounds.at(-1)!;
         const notes = reports.flatMap((r) => r.notes ?? []);
-        const exitCode = reports.flatMap(openBlocking).length === 0 ? EXIT_SUCCESS : EXIT_REVIEW_FAILED;
+        const exitCode = progress.ended !== "exhausted" && blockingOf(reports).length === 0 ? EXIT_SUCCESS : EXIT_REVIEW_FAILED;
         return { exitCode, reports, rounds, notes };
       }
     }
@@ -377,6 +489,187 @@ async function waitEscalation(opts: ReviewPhaseOptions): Promise<{ action: "cont
   } finally {
     signal.removeEventListener("abort", onAbort);
   }
+}
+
+/** The latest escalation of `node` (`@tester`, `@review`) in review round `round`, open or resolved. */
+async function latestOf(runDir: string, node: string, round: number): Promise<EscalationRecord | undefined> {
+  return (await loadEscalations(runDir))
+    .filter((r) => r.node === node && r.round === round)
+    .sort((a, b) => Number(b.id.slice(1)) - Number(a.id.slice(1)))[0];
+}
+
+/** The `## Decision` lines of round `round`'s `@tester` and `@review` escalations resolved with `continue`. */
+async function reviewDecision(runDir: string, round: number): Promise<string[]> {
+  const all = await loadEscalations(runDir);
+  const out: string[] = [];
+  for (const node of [REVIEW_NODE.tester, REVIEW_NODE.review]) {
+    const record = all
+      .filter((r) => r.node === node && r.round === round && r.status === "resolved")
+      .sort((a, b) => Number(b.id.slice(1)) - Number(a.id.slice(1)))[0];
+    if (!record) continue;
+    const choice = reviewChoice(record, all);
+    if (choice.action === "continue") out.push(...choice.decision);
+  }
+  return out;
+}
+
+/** What the stored resolution of a resolved review escalation decided. */
+function reviewChoice(record: EscalationRecord, all: readonly EscalationRecord[]): ReviewEscalationChoice {
+  const parsed = resolutionSchema.safeParse(record.resolution);
+  if (!parsed.success) return { action: "continue", decision: [] };
+  const resolution = parsed.data;
+  if (resolution.action === "abort") return { action: "abort" };
+  const escalations = all.filter((r) => resolution.escalationIds.includes(r.id) && r.node === record.node);
+  const said = !!resolution.guidance?.trim() || (resolution.answers ?? []).length > 0;
+  return { action: "continue", decision: said ? decisionSection({ escalations, resolution, reopened: false }) : [] };
+}
+
+/**
+ * Waits for the resolution of a review escalation (`@tester`, `@review`) when it is still open, then returns what it
+ * decided. While it waits the run page shows it (`escalation:open`), and `agent` shows as escalated.
+ */
+async function decideReview(
+  opts: PhaseOptions,
+  record: EscalationRecord,
+  agent?: { agent: ReviewAgent; label: string },
+): Promise<ReviewEscalationChoice> {
+  let current = record;
+  if (current.status === "open") {
+    opts.events?.emit("escalation:open", {
+      id: current.id,
+      node: current.node,
+      source: current.source,
+      ...(current.findings ? { findings: current.findings } : {}),
+      ...(current.cases ? { cases: current.cases } : {}),
+    });
+    opts.log(`${nodeLabel(current.node)}: waiting for a decision on ${current.id}: ${current.reason}`);
+    if (agent) opts.events?.emit("agent:status", { agent: agent.agent, status: "escalated", label: agent.label });
+    current = await waitResolved(opts, current.id);
+    if (agent) opts.events?.emit("agent:end", { agent: agent.agent, label: agent.label, ok: true });
+  }
+  return reviewChoice(current, await loadEscalations(opts.runDir));
+}
+
+/** Waits until escalation `id` is resolved; an abort of the run, a quit or Ctrl+C ends the wait with an interrupt. */
+async function waitResolved(opts: PhaseOptions, id: string): Promise<EscalationRecord> {
+  const { signal } = opts;
+  const interrupted = (): Error =>
+    signal.reason instanceof Error
+      ? signal.reason
+      : new InterruptedError("the run was interrupted while waiting for a decision", { step: "escalation", hint: opts.hint });
+  for (;;) {
+    const record = (await loadEscalations(opts.runDir)).find((r) => r.id === id);
+    if (!record) throw new Error(`escalation ${id} is missing`);
+    if (record.status === "resolved") return record;
+    if (signal.aborted) throw interrupted();
+    const next = opts.escalation?.next;
+    if (!next) throw interrupted();
+    let onAbort!: () => void;
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(interrupted());
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      if (!(await Promise.race([next(), aborted]))) throw interrupted();
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+/**
+ * After the live tester exits: reads its escalation file and records `E<n>` (node `@tester`). Returns the escalated
+ * case ids, or undefined when it did not escalate or the file is invalid (the report still counts). A round that
+ * already has a `@tester` escalation (after a resume) keeps it.
+ */
+async function takeTesterEscalation(
+  opts: PhaseOptions,
+  round: number,
+  file: string,
+  plan: TestPlan,
+  step: string,
+): Promise<Set<string> | undefined> {
+  const inbox = await readInbox(file, testerEscalationFileSchema);
+  await removeInbox(file);
+  const existing = await latestOf(opts.runDir, REVIEW_NODE.tester, round);
+  if (existing) return new Set(existing.cases ?? []);
+  if (inbox.kind === "none") return undefined;
+  if (inbox.kind === "invalid") {
+    opts.log(`${step}: tester escalation file is invalid: ${inbox.message}`);
+    return undefined;
+  }
+  const known = new Set(plan.cases.map((c) => c.id));
+  const unknown = inbox.file.cases.filter((c) => !known.has(c));
+  const cases = [...new Set(inbox.file.cases.filter((c) => known.has(c)))];
+  if (cases.length === 0) {
+    opts.log(`${step}: tester escalation file is invalid: unknown case(s) ${unknown.join(", ")}`);
+    return undefined;
+  }
+  if (unknown.length > 0) opts.log(`${step}: the tester escalated unknown case(s) ${unknown.join(", ")}; ignoring them`);
+  const record = await opts.escalation!.recordTester!({ ...inbox.file, cases }, round);
+  opts.log(`${step}: escalated (${record.id}): ${record.reason}`);
+  return new Set(cases);
+}
+
+/** The engine's `@review` escalation of round `round`, about the findings still `open` after the fix passes. */
+function reviewEscalation(
+  open: readonly Finding[],
+  round: number,
+  autoEscalation: number,
+  fixPasses: number,
+  fixerSummary: string,
+): ReviewEscalationInput {
+  const evidence = [
+    ...open.map((f) => `- ${f.id}: ${f.description}${f.failureScenario ? `\n  Failure scenario: ${f.failureScenario}` : ""}`),
+    ...(fixerSummary.trim() ? ["", "Last fixer summary:", fixerSummary.trim()] : []),
+  ].join("\n");
+  const last = autoEscalation >= MAX_AUTO_ESCALATIONS;
+  return {
+    reason: `${open.length} blocking finding(s) still open after ${fixPasses} fix pass(es)`,
+    evidence,
+    questions: [
+      last
+        ? {
+            id: "q1",
+            question: "The fix budget is spent. Waive these findings, or stop?",
+            suggestedOptions: ["Waive", "Stop"],
+          }
+        : {
+            id: "q1",
+            question: "Waive these findings, give the fixer a direction for one more pass, or stop?",
+            suggestedOptions: ["Waive", "Fix with guidance", "Stop"],
+          },
+    ],
+    findings: [...new Set(open.map((f) => f.id))],
+    round,
+    autoEscalation,
+  };
+}
+
+/**
+ * Applies the run's waivers to round `round`'s reports and, for the cases in `restore`, makes their findings block
+ * again; rewrites the changed report files and shows the new reports (`review:end`).
+ */
+async function settleRound(
+  opts: PhaseOptions,
+  round: number,
+  reports: Report[],
+  restore: readonly string[],
+  waivers: readonly Waiver[],
+): Promise<Report[]> {
+  let changed = false;
+  const next: Report[] = [];
+  for (const report of reports) {
+    let r = restore.length > 0 && report.cases ? restoreEscalated(report, restore) : report;
+    r = applyWaivers(r, waivers);
+    if (r !== report) {
+      changed = true;
+      await writeFile(reviewReportPath(opts.runDir, round, r.reviewer), `${JSON.stringify(r, null, 2)}\n`);
+    }
+    next.push(r);
+  }
+  if (changed) opts.events?.emit("review:end", { round, reports: next });
+  return next;
 }
 
 /** The note of a built-in reviewer's report when it ran out of attempts (PRD §7.5: like a live test that could not run). */
@@ -442,6 +735,7 @@ async function reviewRound(
   after: { previous: Report[]; fixerSummary: string } | undefined,
   humanRound: number,
   reviewers: readonly Reviewer[],
+  waivers: readonly Waiver[],
   onReport: (kind: ReviewerKind, file: string, reused?: boolean) => Promise<void>,
 ): Promise<Report[]> {
   const { log, signal, hint, workspace: ws } = opts;
@@ -551,9 +845,19 @@ async function reviewRound(
       }
       const onAttempt = attemptEvents(opts, agent, label);
       const own = { provider: providerOf(reviewer), model: reviewer.model ?? opts.model };
+      // The live tester may escalate test plan cases that contradict the spec (docs/prd/test-escalation.md).
+      const inbox =
+        reviewer.type === "tester" && context.testPlan && opts.escalation?.recordTester ? inboxPath(opts.runDir, label, 0) : undefined;
       const raw =
         reviewer.type === "tester"
-          ? await runLiveTester({ ...shared, ...own, previous: previous(kind), onAttempt, reviewer: promptReviewer })
+          ? await runLiveTester({
+              ...shared,
+              ...own,
+              previous: previous(kind),
+              onAttempt,
+              reviewer: promptReviewer,
+              ...(inbox ? { escalationFile: inbox } : {}),
+            })
           : await runCodeReviewer({
               ...shared,
               ...own,
@@ -565,7 +869,11 @@ async function reviewRound(
               onAttempt,
               ...(kind === commentsBy ? { comments } : {}),
             });
-      let report = reviewer.type === "tester" && context.testPlan ? applyTestPlan(raw, context.testPlan, previous(kind)) : raw;
+      const escalated = inbox && context.testPlan ? await takeTesterEscalation(opts, round, inbox, context.testPlan, step) : undefined;
+      let report =
+        reviewer.type === "tester" && context.testPlan
+          ? applyTestPlan(raw, context.testPlan, previous(kind), { waivers, ...(escalated ? { escalated } : {}) })
+          : raw;
       if (kind === commentsBy && humanRound > 0) report = applyCommentVerdicts(report, comments);
       report = applyReviewerRules(report, reviewer);
       if (report !== raw) await writeFile(file, `${JSON.stringify(report, null, 2)}\n`);
@@ -591,10 +899,10 @@ async function reviewRound(
               verdict: "blocked" as const,
               evidence: `no verdict after ${opts.config.attempts} attempts`,
             }));
-          report = applyTestPlan({ ...report, notes: undefined, cases: [...reported, ...missing] }, plan, previous(kind));
+          report = applyTestPlan({ ...report, notes: undefined, cases: [...reported, ...missing] }, plan, previous(kind), { waivers });
           report = { ...report, notes };
         } else {
-          report = applyTestPlan(report, plan, previous(kind));
+          report = applyTestPlan(report, plan, previous(kind), { waivers });
         }
       }
       if (kind === commentsBy && humanRound > 0) {
@@ -692,7 +1000,16 @@ async function fixPass(
           };
     const escalation = opts.escalation;
     const escalate: Partial<FixerOptions> = escalation
-      ? { escalationFile: (attempt) => inboxPath(opts.runDir, runLabel, attempt), onEscalation: (file, attempt) => escalation.record(file, attempt, pass) }
+      ? {
+          escalationFile: (attempt) => inboxPath(opts.runDir, runLabel, attempt),
+          // Without its own `findings`, the fixer's escalation is about the pass's open blocking findings.
+          onEscalation: (file, attempt) =>
+            escalation.record(
+              { ...file, findings: file.findings ?? reports.flatMap((r) => openBlocking(r)).map((f) => f.id) },
+              attempt,
+              pass,
+            ),
+        }
       : {};
     return runFixer({ ...fixer, ...extra, ...escalate, onAttempt, ...trackChanges(opts, AGENT_NODE.fixer) });
   };
