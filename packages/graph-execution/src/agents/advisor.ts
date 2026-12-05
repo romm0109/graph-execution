@@ -7,7 +7,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { draftPath } from "../escalation/draft.js";
-import type { EscalationRecord } from "../escalation/schema.js";
+import { type EscalationRecord, isFixerNode, isReviewNode, nodeLabel } from "../escalation/schema.js";
 import { escalationsDir, loadEscalations } from "../escalation/store.js";
 import { addDetachedWorktree, removeWorktreeIfPresent } from "../git/git.js";
 import type { Task } from "../graph/task.js";
@@ -85,13 +85,15 @@ const RESOLUTION_FORMAT = [
   '  "editTasks"?: [{ "id": string, "content"?: string, "dependencies"?: string[], "validate"?: string[] | false | null }],',
   '  "addTasks"?: [{ "id": string, "content": string, "dependencies"?: string[], "validate"?: string[] | false | null }],',
   '  "removeTasks"?: string[],',
-  '  "reopen"?: string[]                 // merged tasks to run again on top of their work',
+  '  "reopen"?: string[],                // merged tasks to run again on top of their work',
+  '  "waive"?: string[]                  // review escalations only: finding ids that no longer block',
   "}",
   "```",
   "",
   "- `continue`: rerun the escalated task(s) with `guidance`; no task fields allowed.",
   "- `change`: apply the task fields, then rerun the escalated tasks that weren't removed, with `guidance`. Only `pending` or `escalated` tasks can be edited or removed; only `merged` tasks can be reopened; added ids must be new.",
-  "- `abort`: end the run.",
+  "- `abort`: end the run. For a `@tester` or `@review` escalation it ends only the review, as failed (exhausted).",
+  "- `waive` (with `continue`, on `@tester`, `@fixer` or `@review` escalations only): the listed finding ids, which must be in the escalation's `findings`, no longer block; a waived test plan case is reported as `waived`, with `guidance` as the reason. After a review's second `@review` escalation, `continue` needs `waive`.",
 ];
 
 /** Writes `advisor.md` for `input.record` and returns its path, the draft path and the apply command. */
@@ -100,7 +102,7 @@ export async function advisorContext(input: AdvisorContextInput): Promise<Adviso
   const file = advisorContextPath(runDir, record.id);
   const draft = draftPath(runDir, record.id);
   const apply = [input.nodePath, input.cliPath, "resolve", "--run", input.runId, "--file", draft];
-  const who = record.node === "fixer" ? "the review-phase fixer" : `task ${record.node}`;
+  const who = isFixerNode(record.node) ? "the review-phase fixer" : isReviewNode(record.node) ? `the ${nodeLabel(record.node)}` : `task ${record.node}`;
   const out: string[] = [
     `# Escalation ${record.id}`,
     "",
@@ -112,6 +114,7 @@ export async function advisorContext(input: AdvisorContextInput): Promise<Adviso
     "",
     record.evidence,
     "",
+    ...(record.findings?.length ? [`Findings it is about (\`waive\` may list these): ${record.findings.join(", ")}`, ""] : []),
     "Questions:",
     "",
   ];
@@ -123,7 +126,7 @@ export async function advisorContext(input: AdvisorContextInput): Promise<Adviso
   out.push("", "## Other open escalations", "");
   if (input.others.length === 0) out.push("None.");
   for (const o of input.others) {
-    out.push(`- ${o.id} (${o.node === "fixer" ? "fixer" : `task ${o.node}`}, open): ${o.reason}. Record: ${path.join(escalationsDir(runDir), `${o.id}.json`)}`);
+    out.push(`- ${o.id} (${nodeLabel(o.node)}, open): ${o.reason}. Record: ${path.join(escalationsDir(runDir), `${o.id}.json`)}`);
   }
   out.push("", "One resolution can close several escalations: list their ids in `escalationIds`.");
   out.push("", "## Spec", "", input.specPath ? input.specPath : "The run has no spec file.");
@@ -140,8 +143,8 @@ export async function advisorContext(input: AdvisorContextInput): Promise<Adviso
   const base = state?.baseSha;
   if (branch && base) {
     out.push(`The escalated attempt's commits are on \`${branch}\`, cut from \`${base}\`. Its partial work:`, "", "```", `git diff ${base}..${branch}`, "```");
-  } else if (record.node === "fixer" && input.startingCommit) {
-    out.push(`The fixer works on the integration branch \`${input.integrationBranch}\`. The run's changes so far:`, "", "```", `git diff ${input.startingCommit}..${input.integrationBranch}`, "```");
+  } else if (isReviewNode(record.node) && input.startingCommit) {
+    out.push(`The review works on the integration branch \`${input.integrationBranch}\`. The run's changes so far:`, "", "```", `git diff ${input.startingCommit}..${input.integrationBranch}`, "```");
   } else {
     out.push("The escalated attempt left no commits.");
   }

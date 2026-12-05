@@ -1,5 +1,6 @@
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import type { z } from "zod";
 import { renameReplacing } from "../fs/rename.js";
 import { parseReportText } from "../review/report.js";
 import { type EscalationFile, escalationFileSchema, type EscalationRecord, escalationRecordSchema } from "./schema.js";
@@ -11,10 +12,16 @@ export const escalationsDir = (runDir: string): string => path.join(runDir, "esc
 export const inboxPath = (runDir: string, label: string, attempt: number): string =>
   path.join(escalationsDir(runDir), "inbox", `${label.replace(/[^\w.-]+/g, "-")}-a${attempt}.json`);
 
-export type InboxResult = { kind: "none" } | { kind: "invalid"; message: string } | { kind: "valid"; file: EscalationFile };
+export type InboxResult<T = EscalationFile> = { kind: "none" } | { kind: "invalid"; message: string } | { kind: "valid"; file: T };
 
-/** Reads an agent's escalation file: none written, written but not matching the schema, or valid. */
-export async function readInbox(file: string): Promise<InboxResult> {
+/**
+ * Reads an agent's escalation file: none written, written but not matching the schema, or valid. `schema` is the
+ * escalation file schema by default; the live tester's is `testerEscalationFileSchema`.
+ */
+export async function readInbox<T = EscalationFile>(
+  file: string,
+  schema: z.ZodType<T> = escalationFileSchema as unknown as z.ZodType<T>,
+): Promise<InboxResult<T>> {
   let text: string;
   try {
     text = await readFile(file, "utf8");
@@ -28,7 +35,7 @@ export async function readInbox(file: string): Promise<InboxResult> {
   } catch (err) {
     return { kind: "invalid", message: err instanceof Error ? err.message : String(err) };
   }
-  const parsed = escalationFileSchema.safeParse(data);
+  const parsed = schema.safeParse(data);
   if (!parsed.success) {
     const message = parsed.error.issues.map((i) => `${i.path.length > 0 ? `${i.path.join(".")}: ` : ""}${i.message}`).join("; ");
     return { kind: "invalid", message };

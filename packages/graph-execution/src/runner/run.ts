@@ -38,12 +38,13 @@ import { inboxPath, loadEscalations, openEscalations, readInbox, removeInbox, sa
 import {
   applyResolution,
   decisionSection,
+  isReviewAbort,
   type Resolution,
   ResolutionError,
   resolutionSchema,
   runTasksDir,
 } from "../escalation/resolve.js";
-import type { EscalationFile, EscalationRecord } from "../escalation/schema.js";
+import { type EscalationFile, type EscalationRecord, isFixerNode, REVIEW_NODE } from "../escalation/schema.js";
 import {
   AbortRunError,
   EscalatedError,
@@ -67,7 +68,7 @@ import {
   runReviewPhase,
 } from "../review/phase.js";
 import { notPerformed, readRunReviewers, reviewerNode, RUN_REVIEWERS_FILE } from "../review/reviewers.js";
-import type { Report } from "../review/report.js";
+import { planFindingId, type Report } from "../review/report.js";
 import { reconcile } from "../state/resume.js";
 import {
   acquireLock,
@@ -155,7 +156,7 @@ const NODE_TITLE: Record<string, string> = {
 };
 
 /** The `node` of the review-pass fixer's escalations. */
-const FIXER_NODE = "fixer";
+const FIXER_NODE = REVIEW_NODE.fixer;
 
 export interface RunResult {
   exitCode: ExitCode;
@@ -1014,7 +1015,7 @@ async function execute(ctx: RunContext, initialTasks: Task[], store: StateStore,
         if (remaining.length > 0 && store.state.review.phase === "fix") {
           const { round, humanRound } = store.state.review;
           await store.update((s) => {
-            s.review = { phase: "validate", round, validationRounds: 0, reports: {}, humanRound, budgetBase: round };
+            s.review = { phase: "validate", round, validationRounds: 0, reports: {}, humanRound, budgetBase: round, autoEscalations: 0 };
           });
         }
         if (store.state.humanReview && !hub) log("humanReview needs the web view; applying without a human review");
@@ -1124,12 +1125,13 @@ async function execute(ctx: RunContext, initialTasks: Task[], store: StateStore,
     const ids = [...new Set(resolution.escalationIds)];
     events.emit("escalation:resolved", { ids, action: resolution.action });
     log(`${ids.join(", ")}: resolved (${resolution.action})`);
-    if (resolution.action === "abort") {
+    const records = (await loadEscalations(ctx.runDir)).filter((r) => ids.includes(r.id));
+    // An abort of the live tester's or the review's escalation ends only the review (exhausted); the phase waits for it.
+    if (resolution.action === "abort" && !isReviewAbort(resolution, records)) {
       mine.abort(new ResolutionAbortError("aborted by a resolution", { step: "escalation", hint: "" }));
       return { ok: true, requeued: [] };
     }
-    const records = (await loadEscalations(ctx.runDir)).filter((r) => ids.includes(r.id));
-    const fixer = records.filter((r) => r.node === FIXER_NODE);
+    const fixer = records.filter((r) => isFixerNode(r.node));
     if (fixer.length > 0) {
       // Every task is merged by then: only reopened or added tasks can change, and they send the run back to them.
       fixerChoice =
@@ -1160,8 +1162,21 @@ async function execute(ctx: RunContext, initialTasks: Task[], store: StateStore,
   /** The review phase's side of a fixer escalation: records it and waits for the hub's next resolution. */
   function fixerEscalation(hub: RetryHub): FixerEscalation {
     const announce = (record: EscalationRecord): void => {
-      events.emit("escalation:open", { id: record.id, node: record.node, source: record.source });
+      events.emit("escalation:open", {
+        id: record.id,
+        node: record.node,
+        source: record.source,
+        ...(record.findings ? { findings: record.findings } : {}),
+      });
       log(`fixer: waiting for a decision on ${record.id}: ${record.reason}`);
+    };
+    /** Saves a review escalation and lists it in the state; the review phase announces it while it waits. */
+    const saveReview = async (record: Omit<EscalationRecord, "id">): Promise<EscalationRecord> => {
+      const saved = await saveEscalation(ctx.runDir, record);
+      await store.update((s) => {
+        s.escalations.push({ id: saved.id, node: saved.node, status: "open" });
+      });
+      return saved;
     };
     return {
       wait: async () => {
@@ -1187,22 +1202,54 @@ async function execute(ctx: RunContext, initialTasks: Task[], store: StateStore,
         announce(record);
         return record;
       },
+      recordTester: (file, round) =>
+        saveReview({
+          ...file,
+          source: "tester",
+          node: REVIEW_NODE.tester,
+          attempt: 0,
+          round,
+          findings: file.cases.map(planFindingId),
+          createdAt: new Date().toISOString(),
+          status: "open",
+        }),
+      recordReview: (input) =>
+        saveReview({
+          reason: input.reason,
+          evidence: input.evidence,
+          questions: input.questions,
+          findings: input.findings,
+          source: "review",
+          node: REVIEW_NODE.review,
+          attempt: 0,
+          round: input.round,
+          autoEscalation: input.autoEscalation,
+          createdAt: new Date().toISOString(),
+          status: "open",
+        }),
+      next: async () => {
+        if (pendingUpdates.length > 0) {
+          pendingUpdates.shift();
+          return true;
+        }
+        return (await hub.waitResolution()) !== undefined;
+      },
       open: async () => {
-        const record = (await openEscalations(ctx.runDir)).find((r) => r.node === FIXER_NODE);
+        const record = (await openEscalations(ctx.runDir)).find((r) => isFixerNode(r.node));
         if (record) announce(record);
         return record;
       },
       resolved: async (round) => {
         // The latest fixer escalation of this round, when a `continue` resolved it (a `change` restarts the review).
         const record = (await loadEscalations(ctx.runDir))
-          .filter((r) => r.node === FIXER_NODE && r.round === round)
+          .filter((r) => isFixerNode(r.node) && r.round === round)
           .sort((a, b) => Number(b.id.slice(1)) - Number(a.id.slice(1)))[0];
         if (record?.status !== "resolved") return undefined;
         const parsed = resolutionSchema.safeParse(record.resolution);
         if (!parsed.success || parsed.data.action !== "continue") return undefined;
         const resolution = parsed.data;
         const escalations = (await loadEscalations(ctx.runDir)).filter(
-          (r) => r.node === FIXER_NODE && resolution.escalationIds.includes(r.id),
+          (r) => isFixerNode(r.node) && resolution.escalationIds.includes(r.id),
         );
         log(`fixer: rerunning with the decision on ${record.id}`);
         return decisionSection({ escalations, resolution, reopened: false });
@@ -1245,7 +1292,7 @@ async function execute(ctx: RunContext, initialTasks: Task[], store: StateStore,
       } else if (id === AGENT_NODE.fixer) {
         if (review.phase !== "fix") continue;
         // An escalated fixer waits for a decision, not a retry.
-        if (store.state.escalations.some((e) => e.node === FIXER_NODE && e.status === "open")) continue;
+        if (store.state.escalations.some((e) => isFixerNode(e.node) && e.status === "open")) continue;
       }
       targets.push(id);
     }
@@ -1278,7 +1325,15 @@ async function execute(ctx: RunContext, initialTasks: Task[], store: StateStore,
       await rm(reviewReportPath(ctx.runDir, review.round, reviewer.id), { force: true });
       const reports = { ...review.reports };
       delete reports[reviewer.id];
-      store.state.review = { phase: "review", round: review.round, validationRounds: 0, reports, humanRound: review.humanRound, budgetBase: review.budgetBase };
+      store.state.review = {
+        phase: "review",
+        round: review.round,
+        validationRounds: 0,
+        reports,
+        humanRound: review.humanRound,
+        budgetBase: review.budgetBase,
+        autoEscalations: review.autoEscalations,
+      };
     }
     await store.save();
   }

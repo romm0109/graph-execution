@@ -53,12 +53,16 @@ const blocker = {
 };
 
 /** Runs the packed CLI on the diamond in a fresh repo with the fake provider following `script`. */
-async function runPacked(script: unknown, fn: (repo: string, res: { exitCode?: number; stdout: string }) => Promise<void>) {
+async function runPacked(
+  script: unknown,
+  fn: (repo: string, res: { exitCode?: number; stdout: string }) => Promise<void>,
+  args: string[] = [],
+) {
   const repo = await tempRepo();
   try {
     const scriptFile = path.join(repo, ".git", "fake-script.json");
     await writeFile(scriptFile, JSON.stringify(script));
-    const res = await execa(bin, [fixture("diamond"), "--spec", spec, "--provider", "fake"], {
+    const res = await execa(bin, [fixture("diamond"), "--spec", spec, "--provider", "fake", ...args], {
       cwd: repo,
       env: { [FAKE_SCRIPT_ENV]: scriptFile },
       reject: false,
@@ -145,6 +149,8 @@ describe("packed package", () => {
         for (const round of [0, 1, 2, 3]) expect(existsSync(path.join(runDir, "reports", `round${round}`))).toBe(true);
         expect(await gitOut(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
       },
+      // With escalation on, an exhausted review escalates (@review) and waits for a decision instead.
+      ["--no-escalation"],
     ), RUN_TIMEOUT);
 });
 

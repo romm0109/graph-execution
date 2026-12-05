@@ -38,7 +38,11 @@ function findingsTable(reports: readonly Report[], names?: Record<string, string
 }
 
 export function planLine(s: PlanStats): string {
-  const extra = [s.failed > 0 ? `${s.failed} failed` : "", s.blocked > 0 ? `${s.blocked} blocked` : ""].filter(Boolean);
+  const extra = [
+    s.failed > 0 ? `${s.failed} failed` : "",
+    s.blocked > 0 ? `${s.blocked} blocked` : "",
+    s.waived > 0 ? `${s.waived} waived` : "",
+  ].filter(Boolean);
   return `Test plan: ${s.passed}/${s.total} passed${extra.length > 0 ? ` (${extra.join(", ")})` : ""}`;
 }
 
@@ -72,8 +76,13 @@ export function summaryContent(end: RunEnd): SummaryContent {
   if (reports.length > 0) {
     sections.push({ heading: `Findings of the last review (round ${reports[0]!.round})`, lines: findingsTable(reports, names) });
   } else sections.push({ heading: "Findings", lines: ["no review has run yet"] });
-  const plan = planStats(reports.find((r) => r.reviewer === "tester"));
+  const tester = reports.find((r) => r.reviewer === "tester");
+  const plan = planStats(tester);
   if (plan) sections.push({ lines: [planLine(plan)] });
+  const waived = (tester?.cases ?? []).filter((c) => c.verdict === "waived");
+  if (waived.length > 0) {
+    sections.push({ heading: "Waived test cases", lines: waived.map((c) => `- ${c.id}${c.title ? ` (${c.title})` : ""}: ${c.evidence ?? "waived"}`) });
+  }
   if (open.length > 0) sections.push({ heading: "Open blockers and majors", lines: open });
   if (reports.length > 0) sections.push({ heading: "Minor findings", lines: minors.length > 0 ? minors : ["none"] });
   if (notes.length > 0) sections.push({ heading: "Notes", lines: notes.map((n) => `- ${n}`) });

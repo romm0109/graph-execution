@@ -41,10 +41,10 @@ describe("fixer escalation", () => {
     const runDir = await runDirOf();
     const state = await readState(runDir);
     expect(state.review).toMatchObject({ phase: "fix", round: 1 });
-    expect(state.escalations).toEqual([{ id: "E1", node: "fixer", status: "open" }]);
+    expect(state.escalations).toEqual([{ id: "E1", node: "@fixer", status: "open" }]);
     const [record] = await loadEscalations(runDir);
-    expect(escalationRecordSchema.parse(record)).toMatchObject({ id: "E1", node: "fixer", status: "open", attempt: 1 });
-    expect(opened).toEqual([{ id: "E1", node: "fixer", source: "agent" }]);
+    expect(escalationRecordSchema.parse(record)).toMatchObject({ id: "E1", node: "@fixer", status: "open", attempt: 1 });
+    expect(opened).toEqual([{ id: "E1", node: "@fixer", source: "agent", findings: ["F1"] }]);
     expect(statuses).toEqual(["escalated"]);
 
     expect(await hub.submitResolution({ escalationIds: ["E1"], action: "continue", guidance: "keep it" })).toEqual({
@@ -60,7 +60,7 @@ describe("fixer escalation", () => {
     expect(calls[1]!.prompt).toContain("## Decision");
     expect(calls[1]!.prompt).toContain("keep it");
     expect(statuses).toEqual(["escalated", "end true"]);
-    expect((await readState(ctx.runDir)).escalations).toEqual([{ id: "E1", node: "fixer", status: "resolved" }]);
+    expect((await readState(ctx.runDir)).escalations).toEqual([{ id: "E1", node: "@fixer", status: "resolved" }]);
   });
 
   it("reruns a reopened task on change, then restarts the review with a fresh fix budget", async () => {
@@ -93,7 +93,7 @@ describe("fixer escalation", () => {
     expect(result.exitCode).toBe(2);
     const state = await readState(ctx.runDir);
     expect(state.review).toMatchObject({ phase: "fix", round: 1 });
-    expect(state.escalations).toEqual([{ id: "E1", node: "fixer", status: "open" }]);
+    expect(state.escalations).toEqual([{ id: "E1", node: "@fixer", status: "open" }]);
 
     // `--resume` goes back to the same wait without running the fixer first, and continues from it.
     const provider = createFakeProvider({});

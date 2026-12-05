@@ -537,7 +537,8 @@ A resolution is JSON:
 
 - `continue` reruns the escalated task with your guidance (no task fields allowed). `change` edits, adds or removes tasks that haven't started, reopens merged tasks (they run again on top of their merged work), then reruns the escalated tasks. `abort` ends the run.
 - Changed tasks are kept in the run's own copy, `.graph-execution/<run-id>/tasks/`; your task folder is never written.
-- A refused resolution answers `400`/`409` with a code: `invalid`, `graph`, `duplicate_id`, `not_open`, `task_started` (the task started meanwhile), `not_merged`. Redraft it and try again.
+- `waive` (with `continue`, on review escalations only) lists finding ids, such as `plan-T1`, that no longer block. See "Review escalations" below.
+- A refused resolution answers `400`/`409` with a code: `invalid`, `graph`, `duplicate_id`, `not_open`, `task_started` (the task started meanwhile), `not_merged`, `invalid_waive`, `unknown_finding`, `fix_budget_spent`. Redraft it and try again.
 
 From the command line:
 
@@ -546,6 +547,8 @@ From the command line:
 
 Escalation is forced off in suite feature runs in this version.
 
+**Review escalations.** In the review phase a failing test case no longer ends the run without a decision. The live tester escalates a test plan case that contradicts the spec, or needs behaviour the spec doesn't describe (node `@tester`): it reports the case `blocked`, finishes the round, and no fix pass starts until the escalation is resolved. The fixer escalates a finding it can't fix without contradicting the spec (node `@fixer`). When the fix passes are spent with a blocking finding still open, the engine escalates itself (node `@review`) instead of ending the review failed. A resolution can waive findings with `"waive": ["plan-T1"]`: a waived case is reported as `waived` with its reason (the guidance), never as `pass`, and it no longer blocks. Waivers are kept in `.graph-execution/<run-id>/reviews/waivers.json` and survive `--resume`. `continue` with guidance on an `@review` escalation runs exactly one more fix pass. A review escalates on its own at most twice; after the second, only `waive` or `abort` are accepted (`fix_budget_spent`). `abort` on a `@tester` or `@review` escalation ends the review failed (exit 1, like an exhausted review) rather than aborting the run. With `--no-escalation`, in suite review phases, or with `--human`, the review behaves as before. Escalation records carry `findings` (the ids a resolution may waive) and, for `@tester`, `cases`; the run page shows the findings as checkboxes with **Waive selected**.
+
 ## The review loop
 
 After every task is merged:
@@ -553,7 +556,7 @@ After every task is merged:
 1. **Validation gate.** `validate` runs on `graph/<run-id>`. Tasks that pass on their own can still break once merged together. If the gate fails, the fixer gets the failing output, commits a fix, and the gate runs again, for up to `validationRounds` rounds. These rounds don't use up a fix pass. If it still fails after that, the run aborts (exit code 2, resumable). The live view then shows a **validation fixer** node between `validate` and the reviewers.
 2. **Review.** The code reviewer and the live tester run in parallel. Each gets its own throwaway worktree, detached at the head of the integration branch, so they never touch it. Both receive the full `--spec` and the path of the tasks folder. The code reviewer also gets the diff against the starting commit and `REVIEW.md`. The tester also gets `TESTING.md`, the list of changed files and, when there is one, the [test plan](#test-plans-optional). Each one writes a JSON report with findings of severity `blocker`, `major` or `minor`. A finding without a concrete failure scenario is downgraded to minor.
 3. **Fix.** If any blocker or major is still open, the fixer receives both reports and the spec, commits fixes on the integration branch, and validation runs again. Then the reviewers re-review: they verify the previous findings and may only add new blockers or majors.
-4. The loop ends **clean** as soon as a review has no open blockers or majors. The result is then applied to your branch as uncommitted changes (see [the final step](#the-final-step-your-branch-gets-the-changes-uncommitted)). Otherwise it stops after **3 fix passes**, which means at most 4 reviews. Minor findings are listed in the final summary and never trigger a fix pass.
+4. The loop ends **clean** as soon as a review has no open blockers or majors. The result is then applied to your branch as uncommitted changes (see [the final step](#the-final-step-your-branch-gets-the-changes-uncommitted)). Otherwise it stops after **3 fix passes**, which means at most 4 reviews. With [escalation](#escalation) on, it then asks for a decision first (`@review`): waive the findings, one more fix pass with guidance, or stop. Minor findings are listed in the final summary and never trigger a fix pass.
 
 ### Reports that don't parse
 
@@ -835,7 +838,7 @@ them is a breaking change. The content of `graph.json` is not: read it through `
 | Code | Meaning | What is kept |
 |---|---|---|
 | `0` | Success: every task is merged and the last review has no open blockers or majors (or you chose Apply anyway or Drop in a [human review](#human-review-optional)). The result is applied to your branch as uncommitted changes, unless `--no-merge`, a human Drop, or a code review that was not performed kept it on its branch (see [the final step](#the-final-step-your-branch-gets-the-changes-uncommitted)). | The branch `graph/<run-id>` and `.graph-execution/<run-id>/` (state, logs, reports). **All worktrees are removed.** |
-| `1` | Review loop exhausted: blockers or majors are still open after the last fix pass. | Everything: branch, worktrees, reports. |
+| `1` | Review loop exhausted: blockers or majors are still open after the last fix pass (with escalation on: after the `@review` decision), or an `abort` resolution of a `@tester` or `@review` escalation. | Everything: branch, worktrees, reports. |
 | `2` | Abort: retries exhausted, merge resolver failed, validation exhausted, Ctrl+C (also while waiting for a human review), the final apply to your branch failed (`--resume` retries only the apply), or a startup failure (bad arguments, invalid graph, invalid config, missing spec, provider not on the `PATH`, not a git repo). | Everything, ready for `--resume`. |
 | `3` | Launcher only (`--web`): the hand-off to the operating system was blocked and nothing was started. The foreground command to run yourself is printed. See [starting a run from your agent](#starting-a-run-from-your-agent). | Nothing. |
 | `4` | Needs info (`--content`): nothing was ready. The planner's questions are in `state.json` under `plan.questions` (and the refs under `plan.dropped`); `status` is `needs-info`. Final: `--resume` refuses it; start a new run once the questions are answered. With `--web` the run process exits and the page closes. | The branch `graph/<run-id>` and `.graph-execution/<run-id>/`. All worktrees are removed. |

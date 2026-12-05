@@ -42,6 +42,22 @@ describe("summaryLines", () => {
     expect(lines).toContain("  - [Code review] F2 (minor): Naming could be clearer.");
   });
 
+  it("counts waived test cases apart and lists them with their reasons", () => {
+    const tester: Report = {
+      round: 2,
+      reviewer: "tester",
+      findings: [],
+      cases: [
+        { id: "P1", verdict: "waived", evidence: "The Paused card is right", title: "Login works" },
+        { id: "P2", verdict: "pass", evidence: "ok" },
+      ],
+    };
+    const lines = summaryLines(end({ reports: [tester] }));
+    expect(lines).toContain("Test plan: 1/2 passed (1 waived)");
+    expect(lines).toContain("Waived test cases:");
+    expect(lines).toContain("  - P1 (Login works): The Paused card is right");
+  });
+
   it("lists the loop stops, and has no such section without any", () => {
     const stops = [
       { label: "2", why: "it made the same tool call 5 times in a row: Bash" },

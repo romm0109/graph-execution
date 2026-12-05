@@ -73,6 +73,11 @@ export interface FixerResult {
   summary: string;
 }
 
+/** The fix pass's extra escalation paragraph (docs/prd/test-escalation.md): a case it can't fix goes to a decision. */
+export const FIXER_ESCALATION_INSTRUCTION =
+  "If a finding or a failing test case can't be fixed without contradicting the spec, or the spec is wrong or missing " +
+  'what the case expects, escalate now with the finding ids in `"findings"`. Don\'t spend more passes on it.';
+
 export const fixerLabel = (round: number, validationRound?: number): string =>
   validationRound === undefined ? `fix-r${round}` : `fix-r${round}-v${validationRound}`;
 
@@ -192,7 +197,10 @@ export function fixerPrompt(
       "",
     );
   }
-  if (extra.escalationFile) out.push(escalationInstruction(extra.escalationFile), "");
+  if (extra.escalationFile) {
+    out.push(escalationInstruction(extra.escalationFile), "");
+    if (!validationFailure) out.push(FIXER_ESCALATION_INSTRUCTION, "");
+  }
   out.push(COMMIT_INSTRUCTION, PROCESS_INSTRUCTION, "");
   return out.join("\n");
 }

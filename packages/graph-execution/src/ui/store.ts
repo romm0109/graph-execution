@@ -26,7 +26,7 @@ export interface TestPlanView {
     id: string;
     title?: string;
     priority?: "must" | "should";
-    verdict: "pass" | "fail" | "blocked";
+    verdict: "pass" | "fail" | "blocked" | "waived";
     evidence?: string;
   }>;
 }

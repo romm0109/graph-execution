@@ -57,7 +57,8 @@ const attemptSchema = z.looseObject({
   result: z.union([z.string(), z.record(z.string(), z.unknown()), z.null()]).optional(),
   /**
    * Escalates: writes this object as JSON to the run's `escalationFile` (`"invalid"` writes `{}`), then exits 0
-   * without writing or committing anything else. Ignored when the run gives no escalation file.
+   * without writing or committing anything else. Ignored when the run gives no escalation file. The live tester
+   * (role `tester`) escalates and still writes its `report`, as a real tester finishes the round.
    */
   escalate: z.union([z.literal("invalid"), z.record(z.string(), z.unknown())]).optional(),
 });
@@ -241,6 +242,13 @@ export function createFakeProvider(script: FakeScript = {}, options: FakeProvide
     if (attempt.escalate !== undefined && opts.escalationFile) {
       await mkdir(path.dirname(opts.escalationFile), { recursive: true });
       await writeFile(opts.escalationFile, attempt.escalate === "invalid" ? "{}" : JSON.stringify(attempt.escalate));
+      if (opts.role === "tester") {
+        await writeReport(opts, attempt);
+        return [
+          { type: "output", text: "escalated\n" },
+          { type: "exit", code: attempt.exitCode ?? 0 },
+        ];
+      }
       return [
         { type: "output", text: "escalated\n" },
         { type: "exit", code: 0 },

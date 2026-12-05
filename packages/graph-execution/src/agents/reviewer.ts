@@ -229,6 +229,8 @@ export interface ReviewAgentOptions {
   name?: string;
   /** The reviewer's type; the provider role follows from it (`tester` for the live tester, else `reviewer`). */
   type?: "diff" | "tester";
+  /** The live tester's escalation file: given to the provider, and removed before every attempt. */
+  escalationFile?: string;
   /** Creates and removes the throwaway checkout (a multi-repo workspace); a detached worktree of `repo` when omitted. */
   checkout?: Pick<ReviewWorkspace, "addCheckout" | "removeCheckout">;
   setup: readonly string[];
@@ -380,6 +382,8 @@ export async function runReviewAgent(opts: ReviewAgentOptions): Promise<Report> 
           await (opts.checkout?.addCheckout(worktree, opts.head) ?? addDetachedWorktree(repo, worktree, opts.head));
         });
         await rm(reportPath, { force: true });
+        // Only the last attempt's escalation counts, as only its report does.
+        if (opts.escalationFile) await rm(opts.escalationFile, { force: true });
         await mkdir(path.dirname(reportPath), { recursive: true });
         await runSetup(worktree);
       },
@@ -394,6 +398,7 @@ export async function runReviewAgent(opts: ReviewAgentOptions): Promise<Report> 
           signal,
           model: opts.model,
           label,
+          ...(opts.escalationFile ? { escalationFile: opts.escalationFile } : {}),
         });
         for await (const event of agent.events) {
           if (event.type === "output") log(`[${role} ${label}] ${event.text.trimEnd()}`);
